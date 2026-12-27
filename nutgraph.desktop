@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=nutgraph
+GenericName=UPS Graph
+Comment=Graph the readings of NUT UPSes live
+Exec=nutgraph
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;GTK;
+Keywords=UPS;NUT;power;battery;graph;

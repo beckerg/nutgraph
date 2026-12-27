@@ -1,0 +1,117 @@
+.\" Copyright (c) 2026 Greg Becker.  All rights reserved.
+.\" See the LICENSE file for the terms (BSD 2-Clause).
+.\"
+.Dd December 27, 2026
+.Dt NUTGRAPH 1
+.Os
+.Sh NAME
+.Nm nutgraph
+.Nd graph the readings of NUT UPSes live
+.Sh SYNOPSIS
+.Nm
+.Op Fl i Ar secs
+.Op Fl v Ar var Ns Op , Ns Ar var ...
+.Op Fl w Ar mins
+.Op Ar ups Ns Oo @ Ns Ar host Ns Oo : Ns Ar port Oc Oc ...
+.Nm
+.Fl h
+.Sh DESCRIPTION
+.Nm
+reads the variables of one or more uninterruptible power supplies from
+Network UPS Tools
+.Pq NUT
+servers and graphs them in a window as they come in.
+It talks to
+.Xr upsd 8
+over the network, so it works with every UPS that NUT supports, from any
+vendor, local or on another host.
+.Pp
+Each UPS gets a graph of its own, with one panel per unit:
+watts and volt-amperes share a panel, then percent, volts, amperes, hertz,
+temperatures
+.Pq converted to degrees Fahrenheit
+and times
+.Pq converted to minutes ;
+anything else goes in a last panel.
+A variable has the same color in every UPS's graph.
+The legend shows the latest values, or the values under the pointer.
+.Pp
+The sidebar lists each UPS with the time of its last reading, and its
+variables in sections by category
+.Pq battery , input , output , ups ... .
+A UPS and its sections open and close with a click; tick a variable to graph
+it.
+Every reading fetches all of a UPS's numeric variables, so a variable ticked
+later shows its history from the start.
+Up to 24 hours of readings are kept, in memory only.
+.Pp
+The options are as follows:
+.Bl -tag -width "-v vars"
+.It Fl h
+Print the usage and exit.
+.It Fl i Ar secs
+Seconds between readings, 1 to 3600
+.Pq default 10 .
+It can also be changed in the window.
+.It Fl v Ar vars
+Variables ticked at start, separated by commas
+.Pq default Li ups.realpower,ups.power .
+.It Fl w Ar mins
+Minutes of history shown
+.Pq default 60 .
+The window offers 5 minutes to 24 hours.
+.El
+.Pp
+Each
+.Ar ups
+is a UPS name as
+.Xr upsd 8
+knows it, optionally followed by
+.Li @ Ns Ar host
+and
+.Li \&: Ns Ar port
+.Pq default port 3493 .
+With no
+.Ar ups
+given,
+.Nm
+graphs the UPSes it graphed last time, or, the first time, every UPS that
+.Xr upsd 8
+on localhost knows.
+.Sh FILES
+.Bl -tag -width "~/.config/nutgraph/nutgraph.conf"
+.It Pa ~/.config/nutgraph/nutgraph.conf
+The UPSes, the variables ticked, the sections open, the interval, the time
+window and the window's size.
+.Nm
+saves them a second after each change and when its window closes, and
+restores them at the next start.
+A UPS list or
+.Fl i ,
+.Fl v
+or
+.Fl w
+on the command line overrides the saved values.
+.El
+.Sh EXAMPLES
+Graph the local UPS
+.Dq eaton5s
+and the UPS
+.Dq cp1500
+on host
+.Dq gw ,
+reading every 5 seconds:
+.Pp
+.Dl nutgraph -i 5 eaton5s cp1500@gw
+.Pp
+To read a UPS on another host,
+.Xr upsd 8
+there has to listen on a reachable address
+.Pq Cm LISTEN No in Xr upsd.conf 5 ;
+reading needs no login.
+.Sh SEE ALSO
+.Xr upsd.conf 5 ,
+.Xr upsc 8 ,
+.Xr upsd 8
+.Sh AUTHORS
+.An Greg Becker

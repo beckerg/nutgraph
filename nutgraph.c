@@ -1,0 +1,1331 @@
+/*
+ * Copyright (c) 2026 Greg Becker.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ *    list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/* This tool graphs the variables of one or more NUT UPSes live, in an X window.
+ *
+ * With no ups given it graphs the UPSes of last time (see below), or, the
+ * first time, every UPS that upsd on localhost knows.  Each reading asks upsd
+ * for all of a UPS's variables (LIST VAR), so a variable ticked later shows
+ * its history from the start.  The window holds up to 24 hours of readings,
+ * in memory only.
+ *
+ * Each UPS gets a graph of its own, with one panel per unit: W and VA share a
+ * panel, then %, V, A, Hz, temperature (converted to F) and times (converted
+ * to minutes); anything else goes in a last panel.  A variable has the same
+ * color in every UPS's graph.  The legend has one line per variable, with the
+ * latest value or the one under the pointer.  The sidebar lists each UPS (a
+ * section of its own, opened with a click) and its variables in sections by
+ * category (battery, input, ups...), each opened with a click; sections
+ * holding a variable ticked at start open by themselves.
+ *
+ * The UPSes, the variables ticked, the sections open, the interval, the time
+ * window and the window's size are saved in ~/.config/nutgraph/nutgraph.conf
+ * a second after each change and on closing, and come back at the next start;
+ * a UPS list or -i, -v or -w on the command line beats the saved ones.  A UPS
+ * starts folded unless it was left open.
+ */
+#include <sys/types.h>
+
+#include <ctype.h>
+#include <err.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sysexits.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <gtk/gtk.h>
+
+#define NUT_PORT        3493
+#define HISTORY         (24 * 60 * 60)  /* seconds of readings kept */
+#define MAXUPS          16
+
+enum group {
+    G_POWER, G_PERCENT, G_VOLT, G_AMP, G_HZ, G_TEMP, G_TIME, G_OTHER, NGROUPS
+};
+
+static const char *group_unit[NGROUPS] = {
+    "W / VA", "%", "V", "A", "Hz", "\302\260F", "min", ""
+};
+
+struct ups {
+    char               *name;       /* the UPS's name on upsd */
+    char               *host;
+    int                 port;
+    char               *label;      /* name@host */
+    char               *spec;       /* as given: name[@host[:port]] */
+    char              **ticked;     /* saved: variables ticked */
+    char              **opened;     /* saved: categories open */
+    gboolean            open;       /* saved: the UPS unfolded */
+    GtkWidget          *exp;        /* its section in the sidebar */
+    GSocketClient      *client;     /* worker thread only */
+    GSocketConnection  *conn;
+    GDataInputStream   *in;
+    GtkWidget          *status;     /* main thread only */
+    GtkWidget          *box;
+    GHashTable         *sections;   /* category -> its box */
+};
+
+struct series {
+    int         ups;
+    char       *var;
+    int         group;  /* enum group */
+    const char *suffix;
+    int         conv;   /* 1: C to F, 2: s to min */
+    GArray     *t;      /* gint64, seconds */
+    GArray     *v;      /* double */
+    GtkWidget  *check;
+    int         color;
+};
+
+struct pair {
+    char   *var;
+    double  val;
+};
+
+struct reading {
+    int         ups;
+    gint64      t;
+    GPtrArray  *pairs;  /* struct pair */
+    char       *err;
+};
+
+static struct ups   upss[MAXUPS];
+static int          nups;
+static GPtrArray   *series;                 /* struct series, main thread */
+static const char  *progname;
+static char       **preset;                 /* -v */
+static gint         interval = 10;          /* seconds, atomic */
+static int          window = 60;            /* minutes */
+static GHashTable  *colors;                 /* variable -> color + 1 */
+static double       hover_x = -1;
+static GtkWidget   *area;
+static GtkWidget   *mainwin, *mainpaned;
+static gboolean     vflag;                  /* -v given: it beats saved ticks */
+static char        *conf_path;
+static guint        save_pending;
+
+static const double palette[][3] = {
+    { 0.15, 0.39, 0.92 }, { 0.86, 0.15, 0.47 }, { 0.40, 0.64, 0.05 },
+    { 0.85, 0.47, 0.02 }, { 0.49, 0.23, 0.93 }, { 0.03, 0.57, 0.70 },
+    { 0.75, 0.10, 0.10 }, { 0.30, 0.30, 0.30 }, { 0.80, 0.65, 0.00 },
+    { 0.55, 0.35, 0.17 },
+};
+#define NCOLORS (sizeof(palette) / sizeof(palette[0]))
+
+static const int    windows[] = { 5, 10, 30, 60, 180, 360, 720, 1440 };
+#define NWINDOWS        (sizeof(windows) / sizeof(windows[0]))
+
+static void
+usage(void)
+{
+    printf("usage: %s [options] [ups[@host[:port]] ...]\n", progname);
+    printf("usage: %s -h\n", progname);
+    printf("-h          print this help list\n");
+    printf("-i secs     seconds between readings (default: %d)\n", interval);
+    printf("-v vars     variables ticked at start (default: ups.realpower,ups.power)\n");
+    printf("-w mins     minutes of history shown (default: %d)\n", window);
+    printf("\n");
+    printf("ups         a UPS name as upsd knows it, optionally @host and :port\n");
+    printf("            (default: the UPSes of last time, or all on localhost)\n");
+}
+
+/* The unit a variable is drawn in, from its name: NUT has no unit field.
+ */
+static void
+classify(struct series *s)
+{
+    const char *v = s->var;
+
+    s->conv = 0;
+    s->suffix = "";
+    if (strstr(v, "realpower") != NULL) {
+        s->group = G_POWER;
+        s->suffix = "W";
+    } else if (strstr(v, "power") != NULL) {
+        s->group = G_POWER;
+        s->suffix = "VA";
+    } else if (strstr(v, "load") != NULL || strstr(v, "charge") != NULL) {
+        s->group = G_PERCENT;
+        s->suffix = "%";
+    } else if (strstr(v, "voltage") != NULL) {
+        s->group = G_VOLT;
+        s->suffix = "V";
+    } else if (strstr(v, "current") != NULL) {
+        s->group = G_AMP;
+        s->suffix = "A";
+    } else if (strstr(v, "frequency") != NULL) {
+        s->group = G_HZ;
+        s->suffix = "Hz";
+    } else if (strstr(v, "temperature") != NULL) {
+        s->group = G_TEMP;
+        s->suffix = "\302\260F";
+        s->conv = 1;
+    } else if (strstr(v, "runtime") != NULL || strstr(v, "delay") != NULL ||
+        strstr(v, "timer") != NULL) {
+        s->group = G_TIME;
+        s->suffix = "min";
+        s->conv = 2;
+    } else
+        s->group = G_OTHER;
+}
+
+static double
+convert(const struct series *s, double v)
+{
+    switch (s->conv) {
+    case 1:
+        return v * 9 / 5 + 32;
+    case 2:
+        return v / 60;
+    }
+    return v;
+}
+
+/* The NUT protocol, in the worker thread */
+
+static void
+nut_close(struct ups *u)
+{
+    g_clear_object(&u->in);
+    g_clear_object(&u->conn);
+}
+
+static gboolean
+nut_open(struct ups *u, char **errp)
+{
+    GError *error = NULL;
+
+    if (u->conn != NULL)
+        return TRUE;
+    if (u->client == NULL) {
+        u->client = g_socket_client_new();
+        g_socket_client_set_timeout(u->client, 5);
+    }
+    u->conn = g_socket_client_connect_to_host(u->client, u->host, u->port,
+                                              NULL, &error);
+    if (u->conn == NULL) {
+        *errp = g_strdup(error->message);
+        g_error_free(error);
+        return FALSE;
+    }
+    u->in = g_data_input_stream_new(
+        g_io_stream_get_input_stream(G_IO_STREAM(u->conn)));
+    g_data_input_stream_set_newline_type(u->in,
+                                         G_DATA_STREAM_NEWLINE_TYPE_ANY);
+    return TRUE;
+}
+
+static gboolean
+nut_send(struct ups *u, const char *cmd, char **errp)
+{
+    GError *error = NULL;
+    GOutputStream *out;
+
+    out = g_io_stream_get_output_stream(G_IO_STREAM(u->conn));
+    if (!g_output_stream_write_all(out, cmd, strlen(cmd), NULL, NULL,
+        &error)) {
+        *errp = g_strdup(error->message);
+        g_error_free(error);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static char *
+nut_line(struct ups *u, char **errp)
+{
+    GError *error = NULL;
+    char *line;
+
+    line = g_data_input_stream_read_line(u->in, NULL, NULL, &error);
+    if (line == NULL) {
+        *errp = error != NULL ? g_strdup(error->message) :
+            g_strdup("connection closed");
+        g_clear_error(&error);
+    }
+    return line;
+}
+
+/* Parse 'VAR ups name "value"' into name and value; value is unescaped.
+ */
+static gboolean
+parse_var(const char *line, char **name, char **value)
+{
+    const char *p, *q;
+    GString *s;
+
+    if (strncmp(line, "VAR ", 4) != 0)
+        return FALSE;
+    p = strchr(line + 4, ' ');          /* after the UPS name */
+    if (p == NULL)
+        return FALSE;
+    p++;
+    q = strchr(p, ' ');
+    if (q == NULL || q[1] != '"')
+        return FALSE;
+    *name = g_strndup(p, q - p);
+    s = g_string_new(NULL);
+    for (p = q + 2; *p != '\0' && *p != '"'; p++) {
+        if (*p == '\\' && p[1] != '\0')
+            p++;
+        g_string_append_c(s, *p);
+    }
+    *value = g_string_free(s, FALSE);
+    return TRUE;
+}
+
+static gboolean
+numeric(const char *s, double *d)
+{
+    char *end;
+
+    if (*s == '\0')
+        return FALSE;
+    *d = strtod(s, &end);
+    while (isspace((unsigned char)*end))
+        end++;
+    return *end == '\0';
+}
+
+/* One reading of every numeric variable of a UPS.
+ */
+static struct reading *
+nut_read(int i)
+{
+    struct ups *u = &upss[i];
+    struct reading *r;
+    char *cmd, *line, *name, *value, *end;
+    double d;
+
+    r = g_new0(struct reading, 1);
+    r->ups = i;
+    r->t = g_get_real_time() / G_USEC_PER_SEC;
+    r->pairs = g_ptr_array_new();
+    if (!nut_open(u, &r->err))
+        return r;
+    cmd = g_strdup_printf("LIST VAR %s\n", u->name);
+    end = g_strdup_printf("END LIST VAR %s", u->name);
+    if (!nut_send(u, cmd, &r->err))
+        goto fail;
+    for (;;) {
+        if ((line = nut_line(u, &r->err)) == NULL)
+            goto fail;
+        if (strcmp(line, end) == 0) {
+            g_free(line);
+            break;
+        }
+        if (strncmp(line, "ERR ", 4) == 0) {
+            r->err = g_strdup(line + 4);
+            g_free(line);
+            break;
+        }
+        if (parse_var(line, &name, &value)) {
+            if (numeric(value, &d)) {
+                struct pair *p = g_new(struct pair, 1);
+
+                p->var = name;
+                p->val = d;
+                g_ptr_array_add(r->pairs, p);
+            } else
+                g_free(name);
+            g_free(value);
+        }
+        g_free(line);
+    }
+    g_free(cmd);
+    g_free(end);
+    return r;
+fail:
+    nut_close(u);
+    g_free(cmd);
+    g_free(end);
+    return r;
+}
+
+/* The main thread: storing readings */
+
+static gboolean
+member(char **list, const char *s)
+{
+    char **p;
+
+    for (p = list; p != NULL && *p != NULL; p++)
+        if (strcmp(*p, s) == 0)
+            return TRUE;
+    return FALSE;
+}
+
+/* Tick a variable at start: the UPS's saved ticks, or -v / the default.
+ */
+static gboolean
+want(int ups, const char *var)
+{
+    if (!vflag && upss[ups].ticked != NULL)
+        return member(upss[ups].ticked, var);
+    return member(preset, var);
+}
+
+/* The defaults, in ~/.config/nutgraph/nutgraph.conf */
+
+static void
+save_conf(void)
+{
+    GKeyFile *kf;
+    GPtrArray *ticked, *opened, *specs;
+    GHashTableIter it;
+    struct series *s;
+    gpointer cat, box;
+    GError *error = NULL;
+    char *dir, *group;
+    gint width, height;
+    guint i;
+    int u;
+
+    kf = g_key_file_new();
+    g_key_file_set_integer(kf, "nutgraph", "interval",
+                           g_atomic_int_get(&interval));
+    g_key_file_set_integer(kf, "nutgraph", "window", window);
+    gtk_window_get_size(GTK_WINDOW(mainwin), &width, &height);
+    g_key_file_set_integer(kf, "nutgraph", "width", width);
+    g_key_file_set_integer(kf, "nutgraph", "height", height);
+    g_key_file_set_integer(kf, "nutgraph", "sidebar",
+                           gtk_paned_get_position(GTK_PANED(mainpaned)));
+    specs = g_ptr_array_new();
+    for (u = 0; u < nups; u++)
+        g_ptr_array_add(specs, upss[u].spec);
+    g_key_file_set_string_list(kf, "nutgraph", "ups",
+                               (const char * const *)specs->pdata, specs->len);
+    g_ptr_array_free(specs, TRUE);
+
+    for (u = 0; u < nups; u++) {
+        group = g_strdup_printf("ups %s", upss[u].spec);
+        g_key_file_set_boolean(kf, group, "open",
+                               gtk_expander_get_expanded(GTK_EXPANDER(upss[u].exp)));
+        if (upss[u].sections == NULL) {
+            /* No reading yet: keep what was saved
+             */
+            if (upss[u].ticked != NULL)
+                g_key_file_set_string_list(kf, group, "ticked",
+                                           (const char * const *)upss[u].ticked,
+                                           g_strv_length(upss[u].ticked));
+            if (upss[u].opened != NULL)
+                g_key_file_set_string_list(kf, group, "opened",
+                                           (const char * const *)upss[u].opened,
+                                           g_strv_length(upss[u].opened));
+            g_free(group);
+            continue;
+        }
+        ticked = g_ptr_array_new();
+        for (i = 0; i < series->len; i++) {
+            s = g_ptr_array_index(series, i);
+            if (s->ups == u && gtk_toggle_button_get_active(
+                GTK_TOGGLE_BUTTON(s->check)))
+                g_ptr_array_add(ticked, s->var);
+        }
+        g_key_file_set_string_list(kf, group, "ticked",
+                                   (const char * const *)ticked->pdata, ticked->len);
+        g_ptr_array_free(ticked, TRUE);
+        opened = g_ptr_array_new();
+        g_hash_table_iter_init(&it, upss[u].sections);
+        while (g_hash_table_iter_next(&it, &cat, &box))
+            if (gtk_expander_get_expanded(GTK_EXPANDER(
+                gtk_widget_get_parent(box))))
+                g_ptr_array_add(opened, cat);
+        g_key_file_set_string_list(kf, group, "opened",
+                                   (const char * const *)opened->pdata, opened->len);
+        g_ptr_array_free(opened, TRUE);
+        g_free(group);
+    }
+
+    dir = g_path_get_dirname(conf_path);
+    g_mkdir_with_parents(dir, 0755);
+    g_free(dir);
+    if (!g_key_file_save_to_file(kf, conf_path, &error)) {
+        warnx("%s: %s", conf_path, error->message);
+        g_error_free(error);
+    }
+    g_key_file_free(kf);
+}
+
+static gboolean
+save_now(gpointer data)
+{
+    (void)data;
+    save_pending = 0;
+    save_conf();
+    return G_SOURCE_REMOVE;
+}
+
+/* Save a second after the last change, so a burst of changes (the first
+ * reading opening sections) writes the file once.
+ */
+static void
+save_soon(void)
+{
+    if (save_pending != 0)
+        g_source_remove(save_pending);
+    save_pending = g_timeout_add(1000, save_now, NULL);
+}
+
+static void
+expanded(GObject *o, GParamSpec *ps, gpointer data)
+{
+    (void)o;
+    (void)ps;
+    (void)data;
+    save_soon();
+}
+
+static gboolean
+closing(GtkWidget *w, GdkEvent *ev, gpointer data)
+{
+    (void)w;
+    (void)ev;
+    (void)data;
+    if (save_pending != 0) {
+        g_source_remove(save_pending);
+        save_pending = 0;
+    }
+    save_conf();                        /* the window's final size too */
+    return FALSE;
+}
+
+/* Read the saved defaults.  Command-line arguments beat them: -i, -w and -v,
+ * and a UPS list replaces the saved one.
+ */
+static GKeyFile *
+load_conf(gboolean iflag, gboolean wflag)
+{
+    GKeyFile *kf;
+    int v;
+
+    conf_path = g_build_filename(g_get_user_config_dir(), "nutgraph",
+                                 "nutgraph.conf", NULL);
+    kf = g_key_file_new();
+    if (!g_key_file_load_from_file(kf, conf_path, G_KEY_FILE_NONE, NULL)) {
+        g_key_file_free(kf);
+        return NULL;
+    }
+    if (!iflag && (v = g_key_file_get_integer(kf, "nutgraph", "interval",
+        NULL)) >= 1 && v <= 3600)
+        interval = v;
+    if (!wflag && (v = g_key_file_get_integer(kf, "nutgraph", "window",
+        NULL)) >= 1 && v <= HISTORY / 60)
+        window = v;
+    return kf;
+}
+
+static void
+load_ups_conf(GKeyFile *kf, int u)
+{
+    char *group;
+
+    if (kf == NULL)
+        return;
+    group = g_strdup_printf("ups %s", upss[u].spec);
+    upss[u].ticked = g_key_file_get_string_list(kf, group, "ticked", NULL,
+                                                NULL);
+    upss[u].opened = g_key_file_get_string_list(kf, group, "opened", NULL,
+                                                NULL);
+    upss[u].open = g_key_file_get_boolean(kf, group, "open", NULL);
+    g_free(group);
+}
+
+static void
+toggled(GtkToggleButton *b, gpointer data)
+{
+    (void)b;
+    (void)data;
+    gtk_widget_queue_draw(area);
+    save_soon();
+}
+
+/* The box for a variable's category, the part of its name before the first
+ * dot (battery, input, ups...): a section that opens with a click, with its
+ * variables indented under it.  Sections come in the order upsd lists the
+ * variables, which is alphabetical.
+ */
+static GtkWidget *
+section(int ups, const char *var)
+{
+    struct ups *u = &upss[ups];
+    GtkWidget *exp, *box;
+    const char *dot;
+    char *cat, *markup;
+
+    dot = strchr(var, '.');
+    cat = dot != NULL ? g_strndup(var, dot - var) : g_strdup(var);
+    if (u->sections == NULL)
+        u->sections = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                            g_free, NULL);
+    if ((box = g_hash_table_lookup(u->sections, cat)) != NULL) {
+        g_free(cat);
+        return box;
+    }
+    markup = g_markup_printf_escaped("<b>%s</b>", cat);
+    exp = gtk_expander_new(markup);
+    gtk_expander_set_use_markup(GTK_EXPANDER(exp), TRUE);
+    g_free(markup);
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_margin_start(box, 18);
+    gtk_container_add(GTK_CONTAINER(exp), box);
+    gtk_box_pack_start(GTK_BOX(u->box), exp, FALSE, FALSE, 0);
+    gtk_widget_show_all(exp);
+    if (member(u->opened, cat))
+        gtk_expander_set_expanded(GTK_EXPANDER(exp), TRUE);
+    g_signal_connect(exp, "notify::expanded", G_CALLBACK(expanded), NULL);
+    g_hash_table_insert(u->sections, cat, box);
+    return box;
+}
+
+static struct series *
+find_series(int ups, const char *var)
+{
+    struct series *s;
+    GtkWidget *label, *box;
+    const char *dot;
+    gpointer c;
+    char *text;
+    guint i;
+
+    for (i = 0; i < series->len; i++) {
+        s = g_ptr_array_index(series, i);
+        if (s->ups == ups && strcmp(s->var, var) == 0)
+            return s;
+    }
+    s = g_new0(struct series, 1);
+    s->ups = ups;
+    s->var = g_strdup(var);
+    classify(s);
+    s->t = g_array_new(FALSE, FALSE, sizeof(gint64));
+    s->v = g_array_new(FALSE, FALSE, sizeof(double));
+    /* One color per variable name, the same in every UPS's graph
+     */
+    if (colors == NULL)
+        colors = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                       NULL);
+    if ((c = g_hash_table_lookup(colors, var)) != NULL)
+        s->color = GPOINTER_TO_INT(c) - 1;
+    else {
+        s->color = g_hash_table_size(colors) % NCOLORS;
+        g_hash_table_insert(colors, g_strdup(var),
+                            GINT_TO_POINTER(s->color + 1));
+    }
+    g_ptr_array_add(series, s);
+
+    text = g_strdup_printf(
+        "<span foreground=\"#%02x%02x%02x\">\342\226\240</span> %s",
+        (int)(palette[s->color][0] * 255), (int)(palette[s->color][1] * 255),
+        (int)(palette[s->color][2] * 255),
+        (dot = strchr(var, '.')) != NULL ? dot + 1 : var);
+    s->check = gtk_check_button_new();
+    label = gtk_label_new(NULL);
+    gtk_label_set_markup(GTK_LABEL(label), text);
+    gtk_container_add(GTK_CONTAINER(s->check), label);
+    g_free(text);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(s->check),
+                                 want(ups, var));
+    g_signal_connect(s->check, "toggled", G_CALLBACK(toggled), NULL);
+    box = section(ups, var);
+    gtk_box_pack_start(GTK_BOX(box), s->check, FALSE, FALSE, 0);
+    /* With no saved sections, open the ones holding a ticked variable
+     */
+    if (upss[ups].opened == NULL && want(ups, var))
+        gtk_expander_set_expanded(
+            GTK_EXPANDER(gtk_widget_get_parent(box)), TRUE);
+    gtk_widget_show_all(s->check);
+    return s;
+}
+
+static gboolean
+store(gpointer data)
+{
+    struct reading *r = data;
+    struct series *s;
+    struct pair *p;
+    char when[16], *text;
+    guint i, drop;
+    struct tm tm;
+    time_t t;
+
+    for (i = 0; i < r->pairs->len; i++) {
+        p = g_ptr_array_index(r->pairs, i);
+        s = find_series(r->ups, p->var);
+        g_array_append_val(s->t, r->t);
+        g_array_append_val(s->v, p->val);
+        for (drop = 0; drop < s->t->len &&
+            g_array_index(s->t, gint64, drop) < r->t - HISTORY; drop++)
+            ;
+        if (drop > 0) {
+            g_array_remove_range(s->t, 0, drop);
+            g_array_remove_range(s->v, 0, drop);
+        }
+        g_free(p->var);
+        g_free(p);
+    }
+    t = (time_t)r->t;
+    localtime_r(&t, &tm);
+    strftime(when, sizeof(when), "%T", &tm);
+    if (r->err != NULL)
+        text = g_markup_printf_escaped("<b>%s</b>\n<small>%s: %s</small>",
+                                       upss[r->ups].label, when, r->err);
+    else
+        text = g_markup_printf_escaped("<b>%s</b>\n<small>read %s</small>",
+                                       upss[r->ups].label, when);
+    gtk_label_set_markup(GTK_LABEL(upss[r->ups].status), text);
+    g_free(text);
+    g_ptr_array_free(r->pairs, TRUE);
+    g_free(r->err);
+    g_free(r);
+    gtk_widget_queue_draw(area);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer
+worker(gpointer data)
+{
+    gint64 next;
+    int i;
+
+    (void)data;
+    next = g_get_monotonic_time();
+    for (;;) {
+        for (i = 0; i < nups; i++)
+            g_idle_add(store, nut_read(i));
+        next += (gint64)g_atomic_int_get(&interval) * G_USEC_PER_SEC;
+        /* Sleep in steps, so a shorter interval takes effect soon
+         */
+        while (g_get_monotonic_time() < next) {
+            gint64 left = next - g_get_monotonic_time();
+
+            g_usleep(MIN(left, 200000));
+            if (next - g_get_monotonic_time() >
+                (gint64)g_atomic_int_get(&interval) * G_USEC_PER_SEC)
+                next = g_get_monotonic_time() +
+                    (gint64)g_atomic_int_get(&interval) *
+                    G_USEC_PER_SEC;
+        }
+        if (next < g_get_monotonic_time())
+            next = g_get_monotonic_time();
+    }
+    return NULL;
+}
+
+/* Drawing */
+
+static double
+nice_step(double range, int ticks)
+{
+    double raw, mag, f;
+
+    raw = range / ticks;
+    mag = pow(10, floor(log10(raw)));
+    f = raw / mag;
+    if (f < 1.5)
+        f = 1;
+    else if (f < 3)
+        f = 2;
+    else if (f < 7)
+        f = 5;
+    else
+        f = 10;
+    return f * mag;
+}
+
+static void
+fmt_value(char *buf, size_t len, double v, double step)
+{
+    int digits;
+
+    digits = step >= 1 ? 0 : (int)ceil(-log10(step));
+    snprintf(buf, len, "%.*f", digits > 3 ? 3 : digits, v);
+}
+
+/* The value of a series at time t: the reading at or just before t.
+ */
+static gboolean
+value_at(const struct series *s, gint64 t, double *v)
+{
+    guint lo, hi, mid;
+
+    if (s->t->len == 0 || g_array_index(s->t, gint64, 0) > t)
+        return FALSE;
+    lo = 0;
+    hi = s->t->len - 1;
+    while (lo < hi) {
+        mid = (lo + hi + 1) / 2;
+        if (g_array_index(s->t, gint64, mid) <= t)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    *v = convert(s, g_array_index(s->v, double, lo));
+    return TRUE;
+}
+
+static gboolean
+shown(const struct series *s)
+{
+    return gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(s->check));
+}
+
+/* The time span and the plot's left and right edges, shared by the panels.
+ */
+struct frame {
+    double  left, right;
+    gint64  t0, now, hover_t;
+};
+
+/* One panel: the ticked variables of one UPS in one unit, ph high at py.
+ */
+static void
+draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
+           double ph)
+{
+    struct series *s;
+    cairo_text_extents_t te;
+    double lo, hi, step, v, x, y;
+    char buf[64], vbuf[16];
+    gint64 t;
+    guint i, j;
+    int n;
+
+    /* The range of the visible readings */
+    lo = HUGE_VAL;
+    hi = -HUGE_VAL;
+    for (i = 0; i < series->len; i++) {
+        s = g_ptr_array_index(series, i);
+        if (s->ups != ups || s->group != g || !shown(s))
+            continue;
+        for (j = 0; j < s->t->len; j++) {
+            if (g_array_index(s->t, gint64, j) < f->t0)
+                continue;
+            v = convert(s, g_array_index(s->v, double, j));
+            lo = MIN(lo, v);
+            hi = MAX(hi, v);
+        }
+    }
+    if (lo > hi) {
+        lo = 0;
+        hi = 1;
+    }
+    if (hi - lo < 1e-9) {
+        lo -= 1;
+        hi += 1;
+    }
+    step = nice_step(hi - lo, 4);
+    lo = floor(lo / step) * step;
+    hi = ceil(hi / step) * step;
+    if (lo == hi)
+        hi = lo + step;
+
+    /* Grid and y labels */
+    cairo_set_line_width(cr, 1);
+    for (v = lo; v <= hi + step / 2; v += step) {
+        y = py + ph - 10 - (v - lo) / (hi - lo) * (ph - 24);
+        cairo_set_source_rgb(cr, 0.85, 0.87, 0.90);
+        cairo_move_to(cr, f->left, round(y) + 0.5);
+        cairo_line_to(cr, f->right, round(y) + 0.5);
+        cairo_stroke(cr);
+        fmt_value(buf, sizeof(buf), v, step);
+        cairo_text_extents(cr, buf, &te);
+        cairo_set_source_rgb(cr, 0.35, 0.38, 0.42);
+        cairo_move_to(cr, f->left - 6 - te.x_advance, y + 4);
+        cairo_show_text(cr, buf);
+    }
+    cairo_set_source_rgb(cr, 0.35, 0.38, 0.42);
+    cairo_move_to(cr, 6, py + 16);
+    cairo_show_text(cr, group_unit[g]);
+
+    /* The series */
+    cairo_save(cr);
+    cairo_rectangle(cr, f->left, py, f->right - f->left, ph);
+    cairo_clip(cr);
+    cairo_set_line_width(cr, 1.6);
+    for (i = 0; i < series->len; i++) {
+        s = g_ptr_array_index(series, i);
+        if (s->ups != ups || s->group != g || !shown(s))
+            continue;
+        cairo_set_source_rgb(cr, palette[s->color][0],
+                             palette[s->color][1], palette[s->color][2]);
+        n = 0;
+        for (j = 0; j < s->t->len; j++) {
+            t = g_array_index(s->t, gint64, j);
+            if (t < f->t0 && (j + 1 >= s->t->len ||
+                g_array_index(s->t, gint64, j + 1) < f->t0))
+                continue;
+            x = f->left + (double)(t - f->t0) / (f->now - f->t0) *
+                (f->right - f->left);
+            v = convert(s, g_array_index(s->v, double, j));
+            y = py + ph - 10 - (v - lo) / (hi - lo) * (ph - 24);
+            if (n++ == 0)
+                cairo_move_to(cr, x, y);
+            else
+                cairo_line_to(cr, x, y);
+        }
+        cairo_stroke(cr);
+    }
+    cairo_restore(cr);
+
+    /* Legend, one line per variable: latest values, or under the pointer */
+    x = f->left + 8;
+    y = py + 16;
+    for (i = 0; i < series->len; i++) {
+        s = g_ptr_array_index(series, i);
+        if (s->ups != ups || s->group != g || !shown(s))
+            continue;
+        if (value_at(s, f->hover_t, &v)) {
+            fmt_value(vbuf, sizeof(vbuf), v, fabs(v) >= 100 ? 1 : 0.1);
+            snprintf(buf, sizeof(buf), "%s: %s %s", s->var, vbuf,
+                     s->suffix);
+        } else
+            snprintf(buf, sizeof(buf), "%s: -", s->var);
+        cairo_text_extents(cr, buf, &te);
+        cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
+        cairo_rectangle(cr, x - 2, y - 11, te.x_advance + 18, 15);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, palette[s->color][0],
+                             palette[s->color][1], palette[s->color][2]);
+        cairo_rectangle(cr, x, y - 8, 9, 9);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
+        cairo_move_to(cr, x + 13, y);
+        cairo_show_text(cr, buf);
+        y += 16;
+    }
+
+    /* Panel frame */
+    cairo_set_source_rgb(cr, 0.70, 0.73, 0.77);
+    cairo_set_line_width(cr, 1);
+    cairo_rectangle(cr, f->left + 0.5, round(py) + 0.5, f->right - f->left,
+                    round(ph) - 1);
+    cairo_stroke(cr);
+}
+
+/* One graph per UPS with ticked variables, its name on top and one panel per
+ * unit under it; the time axis at the bottom is shared.
+ */
+static gboolean
+draw(GtkWidget *w, cairo_t *cr, gpointer data)
+{
+    struct series *s;
+    struct frame f;
+    gboolean has[MAXUPS][NGROUPS];
+    double width, height, top, bottom, ph, py, x, tstep, tick;
+    int npanels, ntitles, u, g;
+    char tbuf[16];
+    cairo_text_extents_t te;
+    struct tm tm;
+    time_t tt;
+    guint i;
+    gboolean hovering, any;
+
+    (void)data;
+    width = gtk_widget_get_allocated_width(w);
+    height = gtk_widget_get_allocated_height(w);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_paint(cr);
+    cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 11);
+
+    memset(has, 0, sizeof(has));
+    for (i = 0; i < series->len; i++) {
+        s = g_ptr_array_index(series, i);
+        if (shown(s))
+            has[s->ups][s->group] = TRUE;
+    }
+    npanels = ntitles = 0;
+    for (u = 0; u < nups; u++) {
+        any = FALSE;
+        for (g = 0; g < NGROUPS; g++)
+            if (has[u][g]) {
+                npanels++;
+                any = TRUE;
+            }
+        if (any)
+            ntitles++;
+    }
+    if (npanels == 0) {
+        cairo_set_source_rgb(cr, 0.4, 0.4, 0.4);
+        cairo_move_to(cr, 20, 30);
+        cairo_show_text(cr, "Tick a variable on the left to graph it.");
+        return FALSE;
+    }
+
+    f.left = 64;
+    f.right = width - 16;
+    top = 4;
+    bottom = height - 28;
+    ph = (bottom - top - ntitles * 22.0) / npanels;
+    f.now = g_get_real_time() / G_USEC_PER_SEC;
+    f.t0 = f.now - (gint64)window * 60;
+    hovering = hover_x >= f.left && hover_x <= f.right;
+    f.hover_t = hovering ? f.t0 + (gint64)((hover_x - f.left) /
+                                           (f.right - f.left) * (f.now - f.t0)) : f.now;
+
+    py = top;
+    for (u = 0; u < nups; u++) {
+        any = FALSE;
+        for (g = 0; g < NGROUPS; g++)
+            any = any || has[u][g];
+        if (!any)
+            continue;
+        cairo_set_font_size(cr, 12.5);
+        cairo_select_font_face(cr, "DejaVu Sans",
+                               CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
+        cairo_move_to(cr, f.left, py + 16);
+        cairo_show_text(cr, upss[u].label);
+        cairo_select_font_face(cr, "DejaVu Sans",
+                               CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, 11);
+        py += 22;
+        for (g = 0; g < NGROUPS; g++) {
+            if (!has[u][g])
+                continue;
+            draw_panel(cr, &f, u, g, py, ph);
+            py += ph;
+        }
+    }
+
+    /* Time axis */
+    tstep = nice_step((double)(f.now - f.t0), 6);
+    if (tstep < 60)
+        tstep = tstep <= 10 ? 10 : tstep <= 30 ? 30 : 60;
+    else if (tstep < 3600)
+        tstep = tstep <= 120 ? 120 : tstep <= 300 ? 300 :
+            tstep <= 600 ? 600 : tstep <= 900 ? 900 : 1800;
+    else
+        tstep = tstep <= 3600 ? 3600 : tstep <= 7200 ? 7200 : 10800;
+    cairo_set_source_rgb(cr, 0.35, 0.38, 0.42);
+    for (tick = ceil((double)f.t0 / tstep) * tstep; tick <= f.now;
+        tick += tstep) {
+        tt = (time_t)tick;
+        localtime_r(&tt, &tm);
+        strftime(tbuf, sizeof(tbuf), tstep < 60 ? "%T" : "%H:%M", &tm);
+        x = f.left + (tick - f.t0) / (double)(f.now - f.t0) *
+            (f.right - f.left);
+        cairo_text_extents(cr, tbuf, &te);
+        cairo_move_to(cr, x - te.x_advance / 2, bottom + 18);
+        cairo_show_text(cr, tbuf);
+    }
+
+    /* The pointer's time */
+    if (hovering) {
+        cairo_set_source_rgba(cr, 0.2, 0.2, 0.2, 0.5);
+        cairo_set_line_width(cr, 1);
+        cairo_move_to(cr, round(hover_x) + 0.5, top);
+        cairo_line_to(cr, round(hover_x) + 0.5, bottom);
+        cairo_stroke(cr);
+        tt = (time_t)f.hover_t;
+        localtime_r(&tt, &tm);
+        strftime(tbuf, sizeof(tbuf), "%T", &tm);
+        cairo_text_extents(cr, tbuf, &te);
+        cairo_set_source_rgb(cr, 1, 1, 1);
+        cairo_rectangle(cr, hover_x - te.x_advance / 2 - 3, bottom + 5,
+                        te.x_advance + 6, 16);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
+        cairo_move_to(cr, hover_x - te.x_advance / 2, bottom + 18);
+        cairo_show_text(cr, tbuf);
+    }
+    return FALSE;
+}
+
+static gboolean
+motion(GtkWidget *w, GdkEventMotion *ev, gpointer data)
+{
+    (void)data;
+    hover_x = ev->x;
+    gtk_widget_queue_draw(w);
+    return FALSE;
+}
+
+static gboolean
+leave(GtkWidget *w, GdkEventCrossing *ev, gpointer data)
+{
+    (void)ev;
+    (void)data;
+    hover_x = -1;
+    gtk_widget_queue_draw(w);
+    return FALSE;
+}
+
+static gboolean
+tick(gpointer data)
+{
+    (void)data;
+    gtk_widget_queue_draw(area);                /* keep the time axis moving */
+    return G_SOURCE_CONTINUE;
+}
+
+static void
+interval_changed(GtkSpinButton *b, gpointer data)
+{
+    (void)data;
+    g_atomic_int_set(&interval, gtk_spin_button_get_value_as_int(b));
+    save_soon();
+}
+
+static void
+window_changed(GtkComboBox *c, gpointer data)
+{
+    (void)data;
+    window = windows[gtk_combo_box_get_active(c)];
+    gtk_widget_queue_draw(area);
+    save_soon();
+}
+
+/* Setup */
+
+static void
+add_ups(const char *spec)
+{
+    struct ups *u;
+    char *s, *at, *colon;
+
+    if (nups == MAXUPS)
+        errx(EX_USAGE, "at most %d UPSes", MAXUPS);
+    u = &upss[nups++];
+    s = g_strdup(spec);
+    u->port = NUT_PORT;
+    u->host = g_strdup("localhost");
+    if ((at = strchr(s, '@')) != NULL) {
+        *at++ = '\0';
+        if ((colon = strrchr(at, ':')) != NULL) {
+            *colon++ = '\0';
+            u->port = atoi(colon);
+        }
+        g_free(u->host);
+        u->host = g_strdup(at);
+    }
+    u->spec = g_strdup(spec);
+    u->name = s;
+    u->label = strcmp(u->host, "localhost") == 0 ? g_strdup(u->name) :
+        g_strdup_printf("%s@%s", u->name, u->host);
+}
+
+/* No UPS given: every UPS upsd on localhost knows (LIST UPS).
+ */
+static void
+local_upses(void)
+{
+    struct ups tmp = { 0 };
+    char *err = NULL, *line, *name, *p;
+
+    tmp.host = "localhost";
+    tmp.port = NUT_PORT;
+    if (!nut_open(&tmp, &err) || !nut_send(&tmp, "LIST UPS\n", &err))
+        errx(EX_UNAVAILABLE, "upsd on localhost: %s", err);
+    while ((line = nut_line(&tmp, &err)) != NULL) {
+        if (strcmp(line, "END LIST UPS") == 0) {
+            g_free(line);
+            break;
+        }
+        if (strncmp(line, "UPS ", 4) == 0) {
+            name = line + 4;
+            if ((p = strchr(name, ' ')) != NULL)
+                *p = '\0';
+            add_ups(name);
+        }
+        g_free(line);
+    }
+    nut_close(&tmp);
+    g_clear_object(&tmp.client);
+    if (nups == 0)
+        errx(EX_UNAVAILABLE, "upsd on localhost knows no UPS");
+}
+
+int
+main(int argc, char *argv[])
+{
+    GtkWidget *win, *paned, *side, *scroll, *list, *grid, *spin, *combo;
+    GKeyFile *kf;
+    gboolean iflag = FALSE, wflag = FALSE;
+    char buf[32], **specs;
+    unsigned w;
+    int ch, i, width, height, sidebar;
+
+    progname = strrchr(argv[0], '/');
+    progname = progname ? progname + 1 : argv[0];
+
+    preset = g_strsplit("ups.realpower,ups.power", ",", -1);
+
+    while ((ch = getopt(argc, argv, ":hi:v:w:")) != -1) {
+        switch (ch) {
+        case 'h':
+            usage();
+            exit(0);
+
+        case 'i':
+            interval = atoi(optarg);
+            if (interval < 1 || interval > 3600)
+                errx(EX_USAGE, "invalid interval -i %s (1 to 3600 seconds)", optarg);
+            iflag = TRUE;
+            break;
+
+        case 'v':
+            g_strfreev(preset);
+            preset = g_strsplit(optarg, ",", -1);
+            vflag = TRUE;
+            break;
+
+        case 'w':
+            window = atoi(optarg);
+            if (window < 1 || window > HISTORY / 60)
+                errx(EX_USAGE, "invalid window -w %s (1 to %d minutes)", optarg,
+                     HISTORY / 60);
+            wflag = TRUE;
+            break;
+
+        case ':':
+            errx(EX_USAGE, "option -%c requires an argument, use -h for help", optopt);
+
+        default:
+            errx(EX_USAGE, "invalid option -%c, use -h for help", optopt);
+        }
+    }
+    argc -= optind;
+    argv += optind;
+
+    gtk_init(&argc, &argv);
+    series = g_ptr_array_new();
+    kf = load_conf(iflag, wflag);
+    specs = argc == 0 && kf != NULL ?
+        g_key_file_get_string_list(kf, "nutgraph", "ups", NULL, NULL) : NULL;
+    if (argc > 0)
+        for (i = 0; i < argc; i++)
+            add_ups(argv[i]);
+    else if (specs != NULL && specs[0] != NULL)
+        for (i = 0; specs[i] != NULL; i++)
+            add_ups(specs[i]);
+    else
+        local_upses();
+    g_strfreev(specs);
+    for (i = 0; i < nups; i++)
+        load_ups_conf(kf, i);
+    width = 1100;
+    height = 650;
+    sidebar = 0;
+    if (kf != NULL) {
+        if ((ch = g_key_file_get_integer(kf, "nutgraph", "width",
+            NULL)) >= 300)
+            width = ch;
+        if ((ch = g_key_file_get_integer(kf, "nutgraph", "height",
+            NULL)) >= 200)
+            height = ch;
+        sidebar = g_key_file_get_integer(kf, "nutgraph", "sidebar",
+                                         NULL);
+        g_key_file_free(kf);
+    }
+
+    mainwin = win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(win), "nutgraph");
+    gtk_window_set_default_size(GTK_WINDOW(win), width, height);
+    g_signal_connect(win, "delete-event", G_CALLBACK(closing), NULL);
+    g_signal_connect(win, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+
+    mainpaned = paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_container_add(GTK_CONTAINER(win), paned);
+
+    side = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_container_set_border_width(GTK_CONTAINER(side), 8);
+    gtk_paned_pack1(GTK_PANED(paned), side, FALSE, FALSE);
+
+    grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 6);
+    gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Every"), 0, 0, 1, 1);
+    spin = gtk_spin_button_new_with_range(1, 3600, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), interval);
+    g_signal_connect(spin, "value-changed", G_CALLBACK(interval_changed),
+                     NULL);
+    gtk_grid_attach(GTK_GRID(grid), spin, 1, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), gtk_label_new("s"), 2, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Show"), 0, 1, 1, 1);
+    combo = gtk_combo_box_text_new();
+    for (w = 0; w < NWINDOWS; w++) {
+        if (windows[w] < 60)
+            snprintf(buf, sizeof(buf), "%d min", windows[w]);
+        else
+            snprintf(buf, sizeof(buf), "%d h", windows[w] / 60);
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), buf);
+    }
+    for (w = 0; w + 1 < NWINDOWS && windows[w] < window; w++)
+        ;
+    window = windows[w];
+    gtk_combo_box_set_active(GTK_COMBO_BOX(combo), (gint)w);
+    g_signal_connect(combo, "changed", G_CALLBACK(window_changed), NULL);
+    gtk_grid_attach(GTK_GRID(grid), combo, 1, 1, 2, 1);
+    gtk_box_pack_start(GTK_BOX(side), grid, FALSE, FALSE, 0);
+
+    scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(scroll, 250, -1);
+    list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_container_add(GTK_CONTAINER(scroll), list);
+    gtk_box_pack_start(GTK_BOX(side), scroll, TRUE, TRUE, 0);
+    /* Each UPS is a section too, folded at start unless it was left open:
+     * its name and last reading on top, its categories under it.
+     */
+    for (i = 0; i < nups; i++) {
+        GtkWidget *exp;
+
+        upss[i].status = gtk_label_new(NULL);
+        gtk_label_set_xalign(GTK_LABEL(upss[i].status), 0);
+        gtk_label_set_markup(GTK_LABEL(upss[i].status), upss[i].label);
+        upss[i].exp = exp = gtk_expander_new(NULL);
+        gtk_expander_set_label_widget(GTK_EXPANDER(exp), upss[i].status);
+        gtk_expander_set_expanded(GTK_EXPANDER(exp), upss[i].open);
+        g_signal_connect(exp, "notify::expanded", G_CALLBACK(expanded),
+                         NULL);
+        gtk_widget_set_margin_top(exp, i > 0 ? 10 : 0);
+        upss[i].box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_widget_set_margin_start(upss[i].box, 12);
+        gtk_container_add(GTK_CONTAINER(exp), upss[i].box);
+        gtk_box_pack_start(GTK_BOX(list), exp, FALSE, FALSE, 0);
+    }
+
+    area = gtk_drawing_area_new();
+    gtk_widget_add_events(area, GDK_POINTER_MOTION_MASK |
+                          GDK_LEAVE_NOTIFY_MASK);
+    g_signal_connect(area, "draw", G_CALLBACK(draw), NULL);
+    g_signal_connect(area, "motion-notify-event", G_CALLBACK(motion), NULL);
+    g_signal_connect(area, "leave-notify-event", G_CALLBACK(leave), NULL);
+    gtk_paned_pack2(GTK_PANED(paned), area, TRUE, FALSE);
+
+    if (sidebar > 0)
+        gtk_paned_set_position(GTK_PANED(paned), sidebar);
+    gtk_widget_show_all(win);
+    g_timeout_add_seconds(1, tick, NULL);
+    g_thread_unref(g_thread_new("nut", worker, NULL));
+    gtk_main();
+    return 0;
+}

@@ -1,0 +1,39 @@
+# nutgraph
+
+nutgraph graphs the readings of one or more UPSes live, in a window: watts, volt-amperes, load, voltages, battery charge, runtime, temperatures, anything numeric the UPS reports. It reads them from [Network UPS Tools](https://networkupstools.org/) (NUT), so it works with every UPS that NUT supports, from any vendor, on the local machine or on other hosts, side by side.
+
+## Features
+
+- Several UPSes at once, each with a graph of its own, and one panel per unit inside it (W and VA together, then %, V, A, Hz, temperature in °F, times in minutes).
+- The same color for the same variable in every UPS's graph.
+- Readings every 1 to 3600 seconds, shown over 5 minutes to 24 hours; both can be changed in the window.
+- A sidebar with each UPS and its variables in sections by category (battery, input, output, ups...), each opened with a click; tick a variable to graph it. Every reading fetches all of a UPS's numeric variables, so a variable ticked later shows its history from the start.
+- The legend shows the latest values, or the values under the pointer.
+- The UPSes, the variables ticked, the open sections, the interval, the time window and the window's size are saved in `~/.config/nutgraph/nutgraph.conf` and come back at the next start.
+- It talks NUT's network protocol to `upsd` directly: no `upsc` processes, and it reconnects by itself after an outage.
+
+## Requirements
+
+- GTK 3 and `pkg-config`
+- A NUT `upsd` to read from; reading needs no login. For a UPS on another host, its `upsd` has to listen on an address you can reach (`LISTEN` in `upsd.conf`).
+
+## Building
+
+    make
+    make install
+
+`make install` puts the program in `/usr/local/bin`, the man page in `/usr/local/share/man/man1` and a desktop entry in `/usr/local/share/applications`; set `PREFIX` (and `DESTDIR` for staging) to change that. The Makefile works with BSD make and GNU make 4.0 or later. Written on FreeBSD; it should build anywhere GTK 3 does.
+
+## Usage
+
+    nutgraph [-i secs] [-v var[,var...]] [-w mins] [ups[@host[:port]] ...]
+
+For example, the local UPS `eaton5s` and the UPS `cp1500` on host `gw`, every 5 seconds:
+
+    nutgraph -i 5 eaton5s cp1500@gw
+
+After that, plain `nutgraph` brings the same view back. With no UPS given the first time, it graphs every UPS that `upsd` on localhost knows. See `nutgraph(1)` for the details.
+
+## License
+
+BSD 2-Clause; see [LICENSE](LICENSE).
