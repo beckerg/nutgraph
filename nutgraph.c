@@ -40,6 +40,13 @@
  * category (battery, input, ups...), each opened with a click; sections
  * holding a variable ticked at start open by themselves.
  *
+ * A UPS that doesn't answer (its host or upsd down, or upsd's driver lost it)
+ * turns red with the time it went down, in the sidebar (the error in its
+ * tooltip) and over its graph; its lines break there and its legend shows "-"
+ * until it answers again, which it is asked every interval.  Each UPS has a
+ * reader thread of its own, so one that doesn't answer doesn't hold up the
+ * others.  A UPS not read yet gets a placeholder: its name over an empty panel.
+ *
  * The UPSes, the variables ticked, the sections open, the interval, the time
  * window and the window's size are saved in ~/.config/nutgraph/nutgraph.conf
  * a second after each change and on closing, and come back at the next start;
@@ -63,13 +70,12 @@
 #define NUT_PORT        3493
 #define HISTORY         (24 * 60 * 60)  /* seconds of readings kept */
 #define MAXUPS          16
+#define GRID_PX         30              /* least pixels between grid lines */
+#define GRID_MIN        4               /* least grid lines in a panel */
+#define GRAPH_GAP       7               /* pixels between one UPS's graph and the next */
 
 enum group {
     G_POWER, G_PERCENT, G_VOLT, G_AMP, G_HZ, G_TEMP, G_TIME, G_OTHER, NGROUPS
-};
-
-static const char *group_unit[NGROUPS] = {
-    "W / VA", "%", "V", "A", "Hz", "\302\260F", "min", ""
 };
 
 struct ups {
@@ -88,6 +94,7 @@ struct ups {
     GtkWidget          *status;     /* main thread only */
     GtkWidget          *box;
     GHashTable         *sections;   /* category -> its box */
+    gint64              down;       /* unreachable since (s), 0 if not */
 };
 
 struct series {
@@ -662,42 +669,81 @@ find_series(int ups, const char *var)
     return s;
 }
 
+/* Add a reading to a series, and drop the ones older than HISTORY.
+ */
+static void
+append(struct series *s, gint64 t, double v)
+{
+    guint drop;
+
+    g_array_append_val(s->t, t);
+    g_array_append_val(s->v, v);
+
+    for (drop = 0; drop < s->t->len &&
+         g_array_index(s->t, gint64, drop) < t - HISTORY; drop++)
+        ;
+    if (drop > 0) {
+        g_array_remove_range(s->t, 0, drop);
+        g_array_remove_range(s->v, 0, drop);
+    }
+}
+
 static gboolean
 store(gpointer data)
 {
     struct reading *r = data;
+    struct ups *u = &upss[r->ups];
     struct series *s;
     struct pair *p;
-    char when[16], *text;
-    guint i, drop;
+    char when[16], since[16], *text;
+    double gap = NAN;
+    guint i;
     struct tm tm;
     time_t t;
 
     for (i = 0; i < r->pairs->len; i++) {
         p = g_ptr_array_index(r->pairs, i);
-        s = find_series(r->ups, p->var);
-        g_array_append_val(s->t, r->t);
-        g_array_append_val(s->v, p->val);
-        for (drop = 0; drop < s->t->len &&
-            g_array_index(s->t, gint64, drop) < r->t - HISTORY; drop++)
-            ;
-        if (drop > 0) {
-            g_array_remove_range(s->t, 0, drop);
-            g_array_remove_range(s->v, 0, drop);
-        }
+        append(find_series(r->ups, p->var), r->t, p->val);
         g_free(p->var);
         g_free(p);
     }
+
+    /* A failed reading marks a gap (NaN) in each of the UPS's variables, once
+     * per outage: the lines break there and the legend shows "-".
+     */
+    if (r->err != NULL) {
+        for (i = 0; i < series->len; i++) {
+            s = g_ptr_array_index(series, i);
+            if (s->ups == r->ups && s->v->len > 0 &&
+                !isnan(g_array_index(s->v, double, s->v->len - 1)))
+                append(s, r->t, gap);
+        }
+        if (u->down == 0)
+            u->down = r->t;
+    } else {
+        u->down = 0;
+    }
+
     t = (time_t)r->t;
     localtime_r(&t, &tm);
     strftime(when, sizeof(when), "%T", &tm);
-    if (r->err != NULL)
-        text = g_markup_printf_escaped("<b>%s</b>\n<small>%s: %s</small>",
-                                       upss[r->ups].label, when, r->err);
-    else
+    if (r->err != NULL) {
+        t = (time_t)u->down;
+        localtime_r(&t, &tm);
+        strftime(since, sizeof(since), "%T", &tm);
+        text = g_markup_printf_escaped("<span foreground=\"#cc0000\"><b>%s</b>\n"
+                                       "<small>down since %s</small></span>",
+                                       u->label, since);
+    } else {
         text = g_markup_printf_escaped("<b>%s</b>\n<small>read %s</small>",
-                                       upss[r->ups].label, when);
-    gtk_label_set_markup(GTK_LABEL(upss[r->ups].status), text);
+                                       u->label, when);
+    }
+    gtk_label_set_markup(GTK_LABEL(u->status), text);
+
+    /* The error itself can be long: it goes in the tooltip, so it doesn't
+     * widen the sidebar.
+     */
+    gtk_widget_set_tooltip_text(u->status, r->err);
     g_free(text);
     g_ptr_array_free(r->pairs, TRUE);
     g_free(r->err);
@@ -709,14 +755,12 @@ store(gpointer data)
 static gpointer
 worker(gpointer data)
 {
+    int i = GPOINTER_TO_INT(data);
     gint64 next;
-    int i;
 
-    (void)data;
     next = g_get_monotonic_time();
     for (;;) {
-        for (i = 0; i < nups; i++)
-            g_idle_add(store, nut_read(i));
+        g_idle_add(store, nut_read(i));
         next += (gint64)g_atomic_int_get(&interval) * G_USEC_PER_SEC;
         /* Sleep in steps, so a shorter interval takes effect soon
          */
@@ -757,6 +801,22 @@ nice_step(double range, int ticks)
     return f * mag;
 }
 
+/* The next round step up from step: 1 -> 2 -> 5 -> 10 times a power of ten.
+ */
+static double
+next_step(double step)
+{
+    double mag, f;
+
+    mag = pow(10, floor(log10(step) + 1e-9));
+    f = step / mag;
+    if (f < 1.5)
+        return 2 * mag;
+    if (f < 3.5)
+        return 5 * mag;
+    return 10 * mag;
+}
+
 static void
 fmt_value(char *buf, size_t len, double v, double step)
 {
@@ -784,6 +844,9 @@ value_at(const struct series *s, gint64 t, double *v)
         else
             hi = mid - 1;
     }
+    if (isnan(g_array_index(s->v, double, lo)))
+        return FALSE;               /* in a gap: the UPS was unreachable */
+
     *v = convert(s, g_array_index(s->v, double, lo));
     return TRUE;
 }
@@ -792,6 +855,23 @@ static gboolean
 shown(const struct series *s)
 {
     return gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(s->check));
+}
+
+/* Whether a UPS that hasn't been read yet gets a placeholder graph: when it
+ * will have variables ticked once it answers (its saved ticks, or -v / the
+ * default).
+ */
+static gboolean
+placeholder(int u)
+{
+    char **want;
+
+    if (upss[u].sections != NULL)
+        return FALSE;               /* read at least once */
+
+    want = !vflag && upss[u].ticked != NULL ? upss[u].ticked : preset;
+
+    return want != NULL && want[0] != NULL;
 }
 
 /* The time span and the plot's left and right edges, shared by the panels.
@@ -810,10 +890,12 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
     struct series *s;
     cairo_text_extents_t te;
     double lo, hi, step, v, x, y;
-    char buf[64], vbuf[16];
+    char buf[64], vbuf[32], nbuf[16];
+    double vlo, vhi, best, bestmin, first;
+    double namew, valw;
     gint64 t;
     guint i, j;
-    int n;
+    int n, minsteps, maxsteps, nlines, pass;
 
     /* The range of the visible readings */
     lo = HUGE_VAL;
@@ -824,6 +906,8 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
             continue;
         for (j = 0; j < s->t->len; j++) {
             if (g_array_index(s->t, gint64, j) < f->t0)
+                continue;
+            if (isnan(g_array_index(s->v, double, j)))
                 continue;
             v = convert(s, g_array_index(s->v, double, j));
             lo = MIN(lo, v);
@@ -838,9 +922,33 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
         lo -= 1;
         hi += 1;
     }
-    step = nice_step(hi - lo, 4);
-    lo = floor(lo / step) * step;
-    hi = ceil(hi / step) * step;
+    /* The grid: at least GRID_MIN lines whatever the panel's height, and
+     * more as fit with GRID_PX pixels between them, at most 9; on a round
+     * step (1, 2, 5 times a power of ten): the largest round step no larger
+     * than the range that gives enough lines and not too many, or failing
+     * that the largest that gives enough.
+     */
+    minsteps = GRID_MIN - 1;
+    maxsteps = (int)((ph - 24) / GRID_PX);
+    if (maxsteps < minsteps)
+        maxsteps = minsteps;
+    if (maxsteps > 8)
+        maxsteps = 8;
+    vlo = lo;
+    vhi = hi;
+    best = bestmin = 0;
+    first = nice_step(vhi - vlo, 16);
+    for (step = first; step <= vhi - vlo + 1e-9; step = next_step(step)) {
+        n = (int)(ceil(vhi / step - 1e-9) - floor(vlo / step + 1e-9));
+        if (n >= minsteps) {
+            bestmin = step;
+            if (n <= maxsteps)
+                best = step;
+        }
+    }
+    step = best > 0 ? best : bestmin > 0 ? bestmin : first;
+    lo = floor(vlo / step + 1e-9) * step;
+    hi = ceil(vhi / step - 1e-9) * step;
     if (lo == hi)
         hi = lo + step;
 
@@ -858,9 +966,6 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
         cairo_move_to(cr, f->left - 6 - te.x_advance, y + 4);
         cairo_show_text(cr, buf);
     }
-    cairo_set_source_rgb(cr, 0.35, 0.38, 0.42);
-    cairo_move_to(cr, 6, py + 16);
-    cairo_show_text(cr, group_unit[g]);
 
     /* The series */
     cairo_save(cr);
@@ -879,6 +984,10 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
             if (t < f->t0 && (j + 1 >= s->t->len ||
                 g_array_index(s->t, gint64, j + 1) < f->t0))
                 continue;
+            if (isnan(g_array_index(s->v, double, j))) {
+                n = 0;              /* a gap: start a new line after it */
+                continue;
+            }
             x = f->left + (double)(t - f->t0) / (f->now - f->t0) *
                 (f->right - f->left);
             v = convert(s, g_array_index(s->v, double, j));
@@ -892,31 +1001,56 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
     }
     cairo_restore(cr);
 
-    /* Legend, one line per variable: latest values, or under the pointer */
+    /* Legend, one line per variable, with the latest values or those under
+     * the pointer: the values (with their units) start in one column after
+     * the longest name, so the numbers line up (141 VA over 132 W).  The
+     * first pass measures the names, the second draws.
+     */
+    namew = valw = 0;
+    nlines = 0;
     x = f->left + 8;
-    y = py + 16;
-    for (i = 0; i < series->len; i++) {
-        s = g_ptr_array_index(series, i);
-        if (s->ups != ups || s->group != g || !shown(s))
-            continue;
-        if (value_at(s, f->hover_t, &v)) {
-            fmt_value(vbuf, sizeof(vbuf), v, fabs(v) >= 100 ? 1 : 0.1);
-            snprintf(buf, sizeof(buf), "%s: %s %s", s->var, vbuf,
-                     s->suffix);
-        } else
-            snprintf(buf, sizeof(buf), "%s: -", s->var);
-        cairo_text_extents(cr, buf, &te);
-        cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
-        cairo_rectangle(cr, x - 2, y - 11, te.x_advance + 18, 15);
-        cairo_fill(cr);
-        cairo_set_source_rgb(cr, palette[s->color][0],
-                             palette[s->color][1], palette[s->color][2]);
-        cairo_rectangle(cr, x, y - 8, 9, 9);
-        cairo_fill(cr);
-        cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
-        cairo_move_to(cr, x + 13, y);
-        cairo_show_text(cr, buf);
-        y += 16;
+    for (pass = 0; pass < 2; pass++) {
+        y = py + 16;
+        for (i = 0; i < series->len; i++) {
+            s = g_ptr_array_index(series, i);
+            if (s->ups != ups || s->group != g || !shown(s))
+                continue;
+
+            snprintf(buf, sizeof(buf), "%s:", s->var);
+            if (value_at(s, f->hover_t, &v)) {
+                fmt_value(nbuf, sizeof(nbuf), v, fabs(v) >= 100 ? 1 : 0.1);
+                snprintf(vbuf, sizeof(vbuf), "%s %s", nbuf, s->suffix);
+            } else {
+                snprintf(vbuf, sizeof(vbuf), "-");
+            }
+
+            if (pass == 0) {
+                cairo_text_extents(cr, buf, &te);
+                namew = MAX(namew, te.x_advance);
+                cairo_text_extents(cr, vbuf, &te);
+                valw = MAX(valw, te.x_advance);
+                nlines++;
+                continue;
+            }
+
+            cairo_set_source_rgb(cr, palette[s->color][0],
+                                 palette[s->color][1], palette[s->color][2]);
+            cairo_rectangle(cr, x, y - 8, 9, 9);
+            cairo_fill(cr);
+            cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
+            cairo_move_to(cr, x + 13, y);
+            cairo_show_text(cr, buf);
+            cairo_move_to(cr, x + 13 + namew + 6, y);
+            cairo_show_text(cr, vbuf);
+            y += 16;
+        }
+
+        if (pass == 0 && nlines > 0) {
+            cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
+            cairo_rectangle(cr, x - 3, py + 4,
+                            13 + namew + 6 + valw + 7, nlines * 16 + 1);
+            cairo_fill(cr);
+        }
     }
 
     /* Panel frame */
@@ -936,6 +1070,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
     struct series *s;
     struct frame f;
     gboolean has[MAXUPS][NGROUPS];
+    gboolean empty[MAXUPS];
     double width, height, top, bottom, ph, py, x, tstep, tick;
     int npanels, ntitles, u, g;
     char tbuf[16];
@@ -968,6 +1103,11 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
                 npanels++;
                 any = TRUE;
             }
+        empty[u] = !any && placeholder(u);
+        if (empty[u]) {
+            npanels++;              /* one empty panel until it answers */
+            any = TRUE;
+        }
         if (any)
             ntitles++;
     }
@@ -982,7 +1122,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
     f.right = width - 16;
     top = 4;
     bottom = height - 28;
-    ph = (bottom - top - ntitles * 22.0) / npanels;
+    ph = (bottom - top - ntitles * 22.0 - (ntitles - 1) * GRAPH_GAP) / npanels;
     f.now = g_get_real_time() / G_USEC_PER_SEC;
     f.t0 = f.now - (gint64)window * 60;
     hovering = hover_x >= f.left && hover_x <= f.right;
@@ -991,21 +1131,58 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
 
     py = top;
     for (u = 0; u < nups; u++) {
-        any = FALSE;
+        any = empty[u];
         for (g = 0; g < NGROUPS; g++)
             any = any || has[u][g];
         if (!any)
             continue;
+        if (py > top)
+            py += GRAPH_GAP;        /* space between graphs */
         cairo_set_font_size(cr, 12.5);
         cairo_select_font_face(cr, "DejaVu Sans",
                                CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-        cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
         cairo_move_to(cr, f.left, py + 16);
-        cairo_show_text(cr, upss[u].label);
+        if (upss[u].down != 0) {
+            char title[96], since[16];
+            struct tm dtm;
+            time_t dt = (time_t)upss[u].down;
+
+            localtime_r(&dt, &dtm);
+            strftime(since, sizeof(since), "%T", &dtm);
+            snprintf(title, sizeof(title), "%s: down since %s", upss[u].label,
+                     since);
+            cairo_set_source_rgb(cr, 0.80, 0.0, 0.0);
+            cairo_show_text(cr, title);
+        } else {
+            cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
+            cairo_show_text(cr, upss[u].label);
+        }
         cairo_select_font_face(cr, "DejaVu Sans",
                                CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, 11);
         py += 22;
+
+        /* A UPS not read yet: an empty panel, so the layout doesn't jump when
+         * its first reading comes in.
+         */
+        if (empty[u]) {
+            const char *msg = upss[u].down != 0 ? "no readings yet" :
+                "waiting for the first reading";
+
+            cairo_set_source_rgb(cr, 0.70, 0.73, 0.77);
+            cairo_set_line_width(cr, 1);
+            cairo_rectangle(cr, f.left + 0.5, round(py) + 0.5,
+                            f.right - f.left, round(ph) - 1);
+            cairo_stroke(cr);
+            cairo_text_extents(cr, msg, &te);
+            cairo_set_source_rgb(cr, 0.55, 0.57, 0.60);
+            cairo_move_to(cr, (f.left + f.right - te.x_advance) / 2,
+                          py + ph / 2 + 4);
+            cairo_show_text(cr, msg);
+            py += ph;
+            continue;
+        }
+
         for (g = 0; g < NGROUPS; g++) {
             if (!has[u][g])
                 continue;
@@ -1261,11 +1438,15 @@ main(int argc, char *argv[])
     grid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
     gtk_grid_set_column_spacing(GTK_GRID(grid), 6);
+    /* "Every" and "Show" on the left; the interval and the time window share
+     * one column, so they come out the same width.
+     */
     gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Every"), 0, 0, 1, 1);
     spin = gtk_spin_button_new_with_range(1, 3600, 1);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), interval);
     g_signal_connect(spin, "value-changed", G_CALLBACK(interval_changed),
                      NULL);
+    gtk_widget_set_hexpand(spin, TRUE);
     gtk_grid_attach(GTK_GRID(grid), spin, 1, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), gtk_label_new("s"), 2, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Show"), 0, 1, 1, 1);
@@ -1282,7 +1463,8 @@ main(int argc, char *argv[])
     window = windows[w];
     gtk_combo_box_set_active(GTK_COMBO_BOX(combo), (gint)w);
     g_signal_connect(combo, "changed", G_CALLBACK(window_changed), NULL);
-    gtk_grid_attach(GTK_GRID(grid), combo, 1, 1, 2, 1);
+    gtk_widget_set_hexpand(combo, TRUE);
+    gtk_grid_attach(GTK_GRID(grid), combo, 1, 1, 1, 1);
     gtk_box_pack_start(GTK_BOX(side), grid, FALSE, FALSE, 0);
 
     scroll = gtk_scrolled_window_new(NULL, NULL);
@@ -1325,7 +1507,13 @@ main(int argc, char *argv[])
         gtk_paned_set_position(GTK_PANED(paned), sidebar);
     gtk_widget_show_all(win);
     g_timeout_add_seconds(1, tick, NULL);
-    g_thread_unref(g_thread_new("nut", worker, NULL));
+
+    /* One reader thread per UPS, so a host that doesn't answer doesn't
+     * hold up the readings of the others.
+     */
+    for (i = 0; i < nups; i++)
+        g_thread_unref(g_thread_new(upss[i].label, worker, GINT_TO_POINTER(i)));
+
     gtk_main();
     return 0;
 }

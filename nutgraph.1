@@ -45,6 +45,19 @@ Every reading fetches all of a UPS's numeric variables, so a variable ticked
 later shows its history from the start.
 Up to 24 hours of readings are kept, in memory only.
 .Pp
+A UPS that does not answer, because its host or
+.Xr upsd 8
+is down or its driver lost the UPS, turns red in the sidebar and over its
+graph, with the time it went down; the error itself shows when the pointer
+rests on its name.
+Its lines break there and its legend shows a dash until it answers again;
+.Nm
+asks it every interval.
+Each UPS is read by a thread of its own, so one that does not answer does
+not hold up the others.
+A UPS that has not answered yet gets a placeholder graph, its name over an
+empty panel, so the layout does not jump when it does.
+.Pp
 The options are as follows:
 .Bl -tag -width "-v vars"
 .It Fl h

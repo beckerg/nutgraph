@@ -10,7 +10,8 @@ nutgraph graphs the readings of one or more UPSes live, in a window: watts, volt
 - A sidebar with each UPS and its variables in sections by category (battery, input, output, ups...), each opened with a click; tick a variable to graph it. Every reading fetches all of a UPS's numeric variables, so a variable ticked later shows its history from the start.
 - The legend shows the latest values, or the values under the pointer.
 - The UPSes, the variables ticked, the open sections, the interval, the time window and the window's size are saved in `~/.config/nutgraph/nutgraph.conf` and come back at the next start.
-- It talks NUT's network protocol to `upsd` directly: no `upsc` processes, and it reconnects by itself after an outage.
+- It talks NUT's network protocol to `upsd` directly, with a reader thread per UPS: no `upsc` processes.
+- A UPS that stops answering turns red with the time it went down, its lines break at the gap and its legend shows "-"; it is asked again every interval and picks up by itself when it's back.
 
 ## Requirements
 
