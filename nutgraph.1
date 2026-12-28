@@ -36,6 +36,14 @@ and times
 anything else goes in a last panel.
 A variable has the same color in every UPS's graph.
 The legend shows the latest values, or the values under the pointer.
+The Style choice in the sidebar draws the readings as lines from one to
+the next, with a dot on each once they are far enough apart to tell; as
+steps, each reading holding until the next; or as dots alone, nothing
+claimed between readings.
+Auto, the default, draws dots until two readings fall in the same pixel
+column, as in a long time window, and steps from there.
+Where more readings fall in one pixel column than it can show, they make one
+stroke from the lowest to the highest in any style.
 .Pp
 The sidebar lists each UPS with the time of its last reading, and its
 variables in sections by category
@@ -123,7 +131,7 @@ on localhost knows.
 .Bl -tag -width "~/.config/nutgraph/nutgraph.conf"
 .It Pa ~/.config/nutgraph/nutgraph.conf
 The UPSes, the variables ticked, the sections open, the interval, the
-history kept, the time window, the window's size and position (the
+history kept, the time window, the style, the window's size and position (the
 position only if it is still on a monitor), and the device each UPS was
 last seen to be.
 One setting is only there:

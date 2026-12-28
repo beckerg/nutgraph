@@ -63,8 +63,8 @@
  * gets a gap too.
  *
  * The UPSes, the variables ticked, the sections open, the interval, the
- * history kept, the time window, the window's size and position, and the
- * device each UPS was last seen to be are saved in
+ * history kept, the time window, the style, the window's size and position,
+ * and the device each UPS was last seen to be are saved in
  * ~/.config/nutgraph/nutgraph.conf a second after each change and on closing,
  * and come back at the next start (the position only if it is still on a
  * monitor); a UPS list or -i, -k, -v or -w on the command line beats the saved
@@ -93,6 +93,7 @@
 #define GRID_MIN        4               /* least grid lines in a panel */
 #define GRAPH_GAP       7               /* pixels between one UPS's graph and the next */
 #define HATCH           6               /* pixels between the lines of a hatched band */
+#define DOT_GAP         6               /* pixels between readings that get dots on lines */
 
 enum group {
     G_POWER, G_PERCENT, G_VOLT, G_AMP, G_HZ, G_TEMP, G_TIME, G_OTHER, NGROUPS
@@ -189,6 +190,16 @@ static const double palette[][3] = {
     { 0.55, 0.35, 0.17 },
 };
 #define NCOLORS (sizeof(palette) / sizeof(palette[0]))
+
+/* How a series is drawn, by its name in the config and its label */
+#define STYLE_AUTO      0               /* dots until two share a column, then steps */
+#define STYLE_LINES     1
+#define STYLE_STEPS     2
+#define STYLE_DOTS      3
+#define NSTYLES         4
+static const char  *styles[] = { "auto", "lines", "steps", "dots" };
+static const char  *style_labels[] = { "Auto", "Lines", "Steps", "Dots" };
+static int          style = STYLE_AUTO;
 
 static const int    windows[] = { 5, 10, 30, 60, 180, 360, 720, 1440, 2880, 4320,
                               10080 };
@@ -498,6 +509,7 @@ save_conf(void)
                            g_atomic_int_get(&interval));
     g_key_file_set_integer(kf, "nutgraph", "keep", keep);
     g_key_file_set_integer(kf, "nutgraph", "window", window);
+    g_key_file_set_string(kf, "nutgraph", "style", styles[style]);
     g_key_file_set_integer(kf, "nutgraph", "bands", bandpct);
     gtk_window_get_size(GTK_WINDOW(mainwin), &width, &height);
     g_key_file_set_integer(kf, "nutgraph", "width", width);
@@ -657,6 +669,7 @@ static GKeyFile *
 load_conf(gboolean iflag, gboolean kflag, gboolean wflag)
 {
     GKeyFile *kf;
+    char *str;
     int v;
 
     conf_path = g_build_filename(g_get_user_config_dir(), "nutgraph",
@@ -675,6 +688,12 @@ load_conf(gboolean iflag, gboolean kflag, gboolean wflag)
     if (!wflag && (v = g_key_file_get_integer(kf, "nutgraph", "window",
         NULL)) >= 1 && v <= 7 * 24 * 60)
         window = v;
+    if ((str = g_key_file_get_string(kf, "nutgraph", "style", NULL)) != NULL) {
+        for (v = 0; v < NSTYLES; v++)
+            if (strcmp(str, styles[v]) == 0)
+                style = v;
+        g_free(str);
+    }
     if ((v = g_key_file_get_integer(kf, "nutgraph", "bands", NULL)) >= 10 &&
         v <= 100)
         bandpct = v;
@@ -1632,6 +1651,183 @@ draw_span_info(cairo_t *cr, const struct frame *f, int ups, double top,
     cairo_show_text(cr, msg);
 }
 
+/* A pixel column of a series: the readings in it, or a gap (cnt 0).
+ */
+struct column {
+    double  x;
+    double  yfirst, ylast, ymin, ymax;
+    int     cnt;
+};
+
+/* Whether the readings next to column k are at least DOT_GAP pixels away
+ * (a gap or the end counts as far): then a line alone wouldn't show where
+ * the reading is, or a lone one between gaps wouldn't show at all.
+ */
+static gboolean
+alone(const GArray *cols, guint k)
+{
+    const struct column *c, *prev, *next;
+
+    c = &g_array_index(cols, struct column, k);
+    prev = k > 0 ? c - 1 : NULL;
+    next = k + 1 < cols->len ? c + 1 : NULL;
+    if (prev != NULL && prev->cnt > 0 && c->x - prev->x < DOT_GAP)
+        return FALSE;
+    if (next != NULL && next->cnt > 0 && next->x - c->x < DOT_GAP)
+        return FALSE;
+    return TRUE;
+}
+
+/* Whether column k is a reading with no reading next to it, only gaps or
+ * the ends.
+ */
+static gboolean
+lone(const GArray *cols, guint k)
+{
+    const struct column *c = &g_array_index(cols, struct column, k);
+
+    return (k == 0 || (c - 1)->cnt == 0) &&
+        (k + 1 == cols->len || (c + 1)->cnt == 0);
+}
+
+/* Whether a series' readings can all show as dots: never two in one pixel
+ * column, where they would fall on each other.
+ */
+static gboolean
+sparse(const GArray *cols)
+{
+    guint j;
+
+    for (j = 0; j < cols->len; j++)
+        if (g_array_index(cols, struct column, j).cnt > 1)
+            return FALSE;
+    return TRUE;
+}
+
+/* One series in a panel, in the style chosen: lines from reading to
+ * reading (with a dot on each reading that is DOT_GAP pixels or more from
+ * the next), steps that hold each reading until the next (a dot on one alone
+ * between gaps), or dots alone.
+ * Auto picks dots until two readings share a pixel column, then steps.
+ * More readings than pixels (a long window): the readings that fall in the
+ * same pixel column become one vertical stroke from their lowest to their
+ * highest, so the path stays as long as the plot is wide and the spikes
+ * still show.
+ */
+static void
+plot(cairo_t *cr, const struct frame *f, const struct series *s, double py,
+     double ph, double lo, double hi)
+{
+    struct column *c, *prev = NULL, nc;
+    GArray *cols;
+    double x, y;
+    gint64 t;
+    guint j;
+    int n = 0, st;
+
+    /* The readings in the window (and the one before, for the line in from
+     * the left edge), by pixel column
+     */
+    cols = g_array_new(FALSE, FALSE, sizeof(struct column));
+    for (j = 0; j < s->t->len; j++) {
+        t = g_array_index(s->t, gint64, j);
+        if (t < f->t0 && (j + 1 >= s->t->len ||
+            g_array_index(s->t, gint64, j + 1) < f->t0))
+            continue;
+        c = cols->len > 0 ?
+            &g_array_index(cols, struct column, cols->len - 1) : NULL;
+        if (isnan(g_array_index(s->v, double, j))) {
+            if (c != NULL && c->cnt > 0) {
+                memset(&nc, 0, sizeof(nc));
+                g_array_append_val(cols, nc);
+            }
+            continue;
+        }
+        x = f->left + (double)(t - f->t0) / (f->now - f->t0) *
+            (f->right - f->left);
+        y = py + ph - 10 - (convert(s, g_array_index(s->v, double, j)) - lo) /
+            (hi - lo) * (ph - 24);
+        if (c != NULL && c->cnt > 0 && (int)floor(x) == (int)floor(c->x)) {
+            c->ymin = MIN(c->ymin, y);
+            c->ymax = MAX(c->ymax, y);
+            c->ylast = y;
+            c->cnt++;
+            continue;
+        }
+        nc.x = x;
+        nc.yfirst = nc.ylast = nc.ymin = nc.ymax = y;
+        nc.cnt = 1;
+        g_array_append_val(cols, nc);
+    }
+
+    /* Auto: dots until two readings share a column, then steps */
+    st = style;
+    if (st == STYLE_AUTO)
+        st = sparse(cols) ? STYLE_DOTS : STYLE_STEPS;
+
+    /* Dots: a dot per reading, a stroke per column of several, as wide as
+     * the lines of the other styles (a round end shows one of no length)
+     */
+    if (st == STYLE_DOTS) {
+        cairo_set_line_width(cr, 1.6);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        for (j = 0; j < cols->len; j++) {
+            c = &g_array_index(cols, struct column, j);
+            if (c->cnt == 1) {
+                cairo_new_sub_path(cr);
+                cairo_arc(cr, c->x, c->yfirst, 1.2, 0, 2 * M_PI);
+                cairo_fill(cr);
+            } else if (c->cnt > 1) {
+                cairo_move_to(cr, c->x, c->ymin);
+                cairo_line_to(cr, c->x, c->ymax);
+                cairo_stroke(cr);
+            }
+        }
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+        g_array_free(cols, TRUE);
+        return;
+    }
+
+    /* Lines or steps; a gap starts a new line after it */
+    cairo_set_line_width(cr, 1.6);
+    for (j = 0; j < cols->len; j++) {
+        c = &g_array_index(cols, struct column, j);
+        if (c->cnt == 0) {
+            n = 0;
+            continue;
+        }
+        if (n++ == 0) {
+            cairo_move_to(cr, c->x, c->yfirst);
+        } else {
+            if (st == STYLE_STEPS)
+                cairo_line_to(cr, c->x, prev->ylast);
+            cairo_line_to(cr, c->x, c->yfirst);
+        }
+        if (c->cnt > 1) {
+            cairo_line_to(cr, c->x, c->ymin);
+            cairo_line_to(cr, c->x, c->ymax);
+            cairo_line_to(cr, c->x, c->ylast);
+        }
+        prev = c;
+    }
+    cairo_stroke(cr);
+
+    /* A dot where a line alone wouldn't show the reading: on lines where
+     * the readings are far apart, on steps where one stands alone between
+     * gaps
+     */
+    for (j = 0; j < cols->len; j++) {
+        c = &g_array_index(cols, struct column, j);
+        if (c->cnt == 1 && (st == STYLE_LINES ? alone(cols, j) :
+                            lone(cols, j))) {
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, c->x, c->yfirst, 1.8, 0, 2 * M_PI);
+            cairo_fill(cr);
+        }
+    }
+    g_array_free(cols, TRUE);
+}
+
 /* One panel: the ticked variables of one UPS in one unit, ph high at py.
  */
 static void
@@ -1640,14 +1836,13 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
 {
     struct series *s;
     cairo_text_extents_t te;
-    double lo, hi, step, v, x, y = 0;
+    double lo, hi, step, v, x, y;
     char buf[64], vbuf[32], nbuf[16];
     double vlo, vhi;
     double namew, valw;
     gint64 t;
     guint i, j;
-    int n, nsteps, nlines, pass, cnt, col = 0, pcol;
-    double px, ymin, ymax, ylast;
+    int n, nsteps, nlines, pass;
 
     /* The range of the visible readings */
     lo = HUGE_VAL;
@@ -1719,75 +1914,13 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
     cairo_save(cr);
     cairo_rectangle(cr, f->left, py, f->right - f->left, ph);
     cairo_clip(cr);
-    cairo_set_line_width(cr, 1.6);
     for (i = 0; i < series->len; i++) {
         s = g_ptr_array_index(series, i);
         if (s->ups != ups || s->group != g || !shown(s))
             continue;
         cairo_set_source_rgb(cr, palette[s->color][0],
                              palette[s->color][1], palette[s->color][2]);
-
-        /* More readings than pixels (a long window): the readings that fall
-         * in the same pixel column are drawn as one vertical stroke from
-         * their lowest to their highest, so the path stays as long as the
-         * plot is wide and the spikes still show.
-         */
-        n = 0;
-        cnt = 0;
-        pcol = -1;
-        px = ymin = ymax = ylast = 0;
-        for (j = 0; j <= s->t->len; j++) {
-            gboolean gap = FALSE, flush;
-
-            if (j < s->t->len) {
-                t = g_array_index(s->t, gint64, j);
-                if (t < f->t0 && (j + 1 >= s->t->len ||
-                    g_array_index(s->t, gint64, j + 1) < f->t0))
-                    continue;
-                gap = isnan(g_array_index(s->v, double, j));
-                if (!gap) {
-                    x = f->left + (double)(t - f->t0) / (f->now - f->t0) *
-                        (f->right - f->left);
-                    v = convert(s, g_array_index(s->v, double, j));
-                    y = py + ph - 10 - (v - lo) / (hi - lo) * (ph - 24);
-                    col = (int)x;
-                }
-            }
-
-            /* Finish the column before: at a gap, a new column or the end */
-            flush = j == s->t->len || gap || col != pcol;
-            if (flush && cnt > 1) {
-                cairo_line_to(cr, px, ymin);
-                cairo_line_to(cr, px, ymax);
-                cairo_line_to(cr, px, ylast);
-            }
-            if (j == s->t->len)
-                break;
-            if (gap) {
-                n = 0;              /* a gap: start a new line after it */
-                cnt = 0;
-                pcol = -1;
-                continue;
-            }
-
-            if (col == pcol) {
-                ymin = MIN(ymin, y);
-                ymax = MAX(ymax, y);
-                ylast = y;
-                cnt++;
-                continue;
-            }
-
-            if (n++ == 0)
-                cairo_move_to(cr, x, y);
-            else
-                cairo_line_to(cr, x, y);
-            pcol = col;
-            px = x;
-            ymin = ymax = ylast = y;
-            cnt = 1;
-        }
-        cairo_stroke(cr);
+        plot(cr, f, s, py, ph, lo, hi);
     }
 
     /* Where another device started answering under this UPS's name: a
@@ -2127,6 +2260,15 @@ window_changed(GtkComboBox *c, gpointer data)
     save_soon();
 }
 
+static void
+style_changed(GtkComboBox *c, gpointer data)
+{
+    (void)data;
+    style = gtk_combo_box_get_active(c);
+    gtk_widget_queue_draw(area);
+    save_soon();
+}
+
 /* Setup */
 
 static void
@@ -2344,6 +2486,16 @@ main(int argc, char *argv[])
     g_signal_connect(combo, "changed", G_CALLBACK(window_changed), NULL);
     gtk_widget_set_hexpand(combo, TRUE);
     gtk_grid_attach(GTK_GRID(grid), combo, 1, 1, 1, 1);
+
+    gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Style"), 0, 2, 1, 1);
+    combo = gtk_combo_box_text_new();
+    for (i = 0; i < NSTYLES; i++)
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo),
+                                       style_labels[i]);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(combo), style);
+    g_signal_connect(combo, "changed", G_CALLBACK(style_changed), NULL);
+    gtk_widget_set_hexpand(combo, TRUE);
+    gtk_grid_attach(GTK_GRID(grid), combo, 1, 2, 1, 1);
     gtk_box_pack_start(GTK_BOX(side), grid, FALSE, FALSE, 0);
 
     scroll = gtk_scrolled_window_new(NULL, NULL);
