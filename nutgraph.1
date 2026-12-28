@@ -172,10 +172,25 @@ The UPSes, the variables ticked, the sections open, the interval, the
 history kept, the time window, the style, the window's size and position (the
 position only if it is still on a monitor), and the device each UPS was
 last seen to be and the interval it learned.
-One setting is only there:
+Two settings are only there:
 .Li bands ,
 how much of a graph's height its outage bands fill, centered, in percent
-.Pq 10 to 100, default 85 .
+.Pq 10 to 100, default 85 ;
+and
+.Li theme ,
+.Cm auto
+.Pq the default ,
+.Cm light
+or
+.Cm dark :
+with
+.Cm auto
+the graphs are drawn dark when the GTK theme is, and otherwise
+.Cm light
+or
+.Cm dark
+sets them, and asks GTK for the theme's dark variant or not for the rest of
+the window.
 .Nm
 saves them a second after each change and when its window closes, and
 restores them at the next start.

@@ -197,13 +197,57 @@ static int          keep = 1;               /* -k: days of history kept */
 static gint64       history = 24 * 60 * 60; /* seconds of readings kept */
 static guint        save_pending;
 
-static const double palette[][3] = {
-    { 0.15, 0.39, 0.92 }, { 0.86, 0.15, 0.47 }, { 0.40, 0.64, 0.05 },
-    { 0.85, 0.47, 0.02 }, { 0.49, 0.23, 0.93 }, { 0.03, 0.57, 0.70 },
-    { 0.75, 0.10, 0.10 }, { 0.30, 0.30, 0.30 }, { 0.80, 0.65, 0.00 },
-    { 0.55, 0.35, 0.17 },
+/* The colors of the graphs, a light set and a dark one.  nutgraph takes the
+ * one that suits its GTK theme (dark if the theme's text is light), unless
+ * "theme" in the config says light or dark; the sidebar is GTK's own.
+ */
+struct colors {
+    double  bg[3];          /* behind the graphs */
+    double  text[3];        /* names and the legend */
+    double  dim[3];         /* scales, the time axis, the model */
+    double  faint[3];       /* an empty panel's text */
+    double  grid[3];
+    double  frame[3];       /* around a panel */
+    double  alert[3];       /* not answering */
+    double  change[3];      /* another device */
+    double  pointer[4];     /* the line under the pointer */
+    double  down[4];        /* the band where a UPS didn't answer */
+    double  off[4];         /* the band where nutgraph wasn't running */
+    double  hatch[4];       /* its lines */
+    double  lines[10][3];   /* a color per variable name */
 };
-#define NCOLORS (sizeof(palette) / sizeof(palette[0]))
+
+static const struct colors light = {
+    { 1, 1, 1 }, { 0.06, 0.09, 0.16 }, { 0.35, 0.38, 0.42 },
+    { 0.55, 0.57, 0.60 }, { 0.85, 0.87, 0.90 }, { 0.70, 0.73, 0.77 },
+    { 0.80, 0.0, 0.0 }, { 0.92, 0.45, 0.05 }, { 0.2, 0.2, 0.2, 0.5 },
+    { 0.85, 0.10, 0.10, 0.12 }, { 0.45, 0.47, 0.50, 0.07 },
+    { 0.45, 0.47, 0.50, 0.40 },
+    {
+        { 0.15, 0.39, 0.92 }, { 0.86, 0.15, 0.47 }, { 0.40, 0.64, 0.05 },
+        { 0.85, 0.47, 0.02 }, { 0.49, 0.23, 0.93 }, { 0.03, 0.57, 0.70 },
+        { 0.75, 0.10, 0.10 }, { 0.30, 0.30, 0.30 }, { 0.80, 0.65, 0.00 },
+        { 0.55, 0.35, 0.17 },
+    },
+};
+
+static const struct colors dark = {
+    { 0.12, 0.13, 0.15 }, { 0.88, 0.90, 0.93 }, { 0.62, 0.65, 0.70 },
+    { 0.45, 0.47, 0.50 }, { 0.24, 0.26, 0.29 }, { 0.38, 0.40, 0.44 },
+    { 1.0, 0.38, 0.35 }, { 1.0, 0.60, 0.20 }, { 0.85, 0.85, 0.85, 0.5 },
+    { 0.95, 0.25, 0.25, 0.20 }, { 0.60, 0.62, 0.66, 0.08 },
+    { 0.60, 0.62, 0.66, 0.35 },
+    {
+        { 0.35, 0.58, 1.00 }, { 0.98, 0.36, 0.62 }, { 0.55, 0.80, 0.20 },
+        { 0.98, 0.62, 0.20 }, { 0.68, 0.50, 1.00 }, { 0.20, 0.75, 0.88 },
+        { 0.95, 0.35, 0.35 }, { 0.75, 0.75, 0.75 }, { 0.95, 0.82, 0.25 },
+        { 0.80, 0.60, 0.40 },
+    },
+};
+#define NCOLORS (sizeof(light.lines) / sizeof(light.lines[0]))
+
+static char        *theme;                  /* "auto", "light" or "dark" */
+static const struct colors *pal = &light;  /* the set in use, while drawing */
 
 /* How a series is drawn, by its name in the config and its label */
 #define STYLE_AUTO      0               /* dots while readings are apart, then steps */
@@ -524,6 +568,8 @@ save_conf(void)
     g_key_file_set_integer(kf, "nutgraph", "keep", keep);
     g_key_file_set_integer(kf, "nutgraph", "window", window);
     g_key_file_set_string(kf, "nutgraph", "style", styles[style]);
+    g_key_file_set_string(kf, "nutgraph", "theme",
+                          theme != NULL ? theme : "auto");
     g_key_file_set_integer(kf, "nutgraph", "bands", bandpct);
     gtk_window_get_size(GTK_WINDOW(mainwin), &width, &height);
     g_key_file_set_integer(kf, "nutgraph", "width", width);
@@ -704,6 +750,12 @@ load_conf(gboolean iflag, gboolean kflag, gboolean wflag)
     if (!wflag && (v = g_key_file_get_integer(kf, "nutgraph", "window",
         NULL)) >= 1 && v <= 7 * 24 * 60)
         window = v;
+    if ((str = g_key_file_get_string(kf, "nutgraph", "theme", NULL)) != NULL) {
+        if (strcmp(str, "light") == 0 || strcmp(str, "dark") == 0)
+            theme = str;
+        else
+            g_free(str);
+    }
     if ((str = g_key_file_get_string(kf, "nutgraph", "style", NULL)) != NULL) {
         for (v = 0; v < NSTYLES; v++)
             if (strcmp(str, styles[v]) == 0)
@@ -784,6 +836,39 @@ section(int ups, const char *var)
     return box;
 }
 
+/* The colors for the graphs: the config's theme, or else the set that suits
+ * the GTK theme, dark if its text is light.
+ */
+static const struct colors *
+colorset(void)
+{
+    GdkRGBA fg;
+
+    if (theme != NULL && strcmp(theme, "dark") == 0)
+        return &dark;
+    if (theme != NULL && strcmp(theme, "light") == 0)
+        return &light;
+    if (mainwin == NULL)
+        return &light;
+    gtk_style_context_get_color(gtk_widget_get_style_context(mainwin),
+                                GTK_STATE_FLAG_NORMAL, &fg);
+    return 0.30 * fg.red + 0.59 * fg.green + 0.11 * fg.blue > 0.5 ?
+        &dark : &light;
+}
+
+/* A color of the set, and one with its alpha */
+static void
+rgb(cairo_t *cr, const double *c)
+{
+    cairo_set_source_rgb(cr, c[0], c[1], c[2]);
+}
+
+static void
+rgba(cairo_t *cr, const double *c)
+{
+    cairo_set_source_rgba(cr, c[0], c[1], c[2], c[3]);
+}
+
 static struct series *
 find_series(int ups, const char *var)
 {
@@ -821,8 +906,9 @@ find_series(int ups, const char *var)
 
     text = g_strdup_printf(
         "<span foreground=\"#%02x%02x%02x\">\342\226\240</span> %s",
-        (int)(palette[s->color][0] * 255), (int)(palette[s->color][1] * 255),
-        (int)(palette[s->color][2] * 255),
+        (int)(colorset()->lines[s->color][0] * 255),
+        (int)(colorset()->lines[s->color][1] * 255),
+        (int)(colorset()->lines[s->color][2] * 255),
         (dot = strchr(var, '.')) != NULL ? dot + 1 : var);
     s->check = gtk_check_button_new();
     label = gtk_label_new(NULL);
@@ -1494,11 +1580,14 @@ store(gpointer data)
     localtime_r(&t, &tm);
     strftime(when, sizeof(when), "%T", &tm);
     if (r->err != NULL) {
+        const double *red = colorset()->alert;
+
         fmt_since(since, sizeof(since), u->down);
-        text = g_markup_printf_escaped("<span foreground=\"#cc0000\">"
+        text = g_markup_printf_escaped("<span foreground=\"#%02x%02x%02x\">"
                                        "<b>%s</b>\n<small>not answering "
                                        "since %s</small></span>",
-                                       u->label, since);
+                                       (int)(red[0] * 255), (int)(red[1] * 255),
+                                       (int)(red[2] * 255), u->label, since);
     } else {
         char rate[32] = "";
 
@@ -1714,17 +1803,17 @@ draw_bands(cairo_t *cr, const struct frame *f, int ups, double py, double ph)
         cairo_rectangle(cr, round(x0), round(top), MAX(round(x1) - round(x0), 1),
                         round(bottom) - round(top));
         if (sp->kind == SPAN_DOWN) {
-            cairo_set_source_rgba(cr, 0.85, 0.10, 0.10, 0.12);
+            rgba(cr, pal->down);
             cairo_fill(cr);
             continue;
         }
 
         /* Not running: a faint tint, and lines at 45 degrees over it */
-        cairo_set_source_rgba(cr, 0.45, 0.47, 0.50, 0.07);
+        rgba(cr, pal->off);
         cairo_fill_preserve(cr);
         cairo_save(cr);
         cairo_clip(cr);
-        cairo_set_source_rgba(cr, 0.45, 0.47, 0.50, 0.40);
+        rgba(cr, pal->hatch);
         cairo_set_line_width(cr, 1);
         hx = phase + floor((x0 - (bottom - top) - phase) / HATCH) * HATCH;
         for (; hx <= x1; hx += HATCH) {
@@ -1793,13 +1882,13 @@ draw_span_info(cairo_t *cr, const struct frame *f, int ups, double top,
     x = hover_x + 8;
     if (x + te.x_advance + 6 > f->right)
         x = hover_x - 8 - te.x_advance;    /* no room right of the pointer */
-    cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
+    cairo_set_source_rgba(cr, pal->bg[0], pal->bg[1], pal->bg[2], 0.92);
     cairo_rectangle(cr, x - 4, (top + bottom) / 2 - 12, te.x_advance + 8, 17);
     cairo_fill(cr);
     if (sp->kind == SPAN_DOWN)
-        cairo_set_source_rgb(cr, 0.80, 0.0, 0.0);
+        rgb(cr, pal->alert);
     else
-        cairo_set_source_rgb(cr, 0.35, 0.38, 0.42);
+        rgb(cr, pal->dim);
     cairo_move_to(cr, x, (top + bottom) / 2);
     cairo_show_text(cr, msg);
 }
@@ -2076,13 +2165,13 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
     cairo_set_line_width(cr, 1);
     for (v = lo; v <= hi + step / 2; v += step) {
         y = py + ph - 10 - (v - lo) / (hi - lo) * (ph - 24);
-        cairo_set_source_rgb(cr, 0.85, 0.87, 0.90);
+        rgb(cr, pal->grid);
         cairo_move_to(cr, f->left, round(y) + 0.5);
         cairo_line_to(cr, f->right, round(y) + 0.5);
         cairo_stroke(cr);
         fmt_value(buf, sizeof(buf), v, step);
         cairo_text_extents(cr, buf, &te);
-        cairo_set_source_rgb(cr, 0.35, 0.38, 0.42);
+        rgb(cr, pal->dim);
         cairo_move_to(cr, f->left - 6 - te.x_advance, y + 4);
         cairo_show_text(cr, buf);
     }
@@ -2095,8 +2184,7 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
         s = g_ptr_array_index(series, i);
         if (s->ups != ups || s->group != g || !shown(s))
             continue;
-        cairo_set_source_rgb(cr, palette[s->color][0],
-                             palette[s->color][1], palette[s->color][2]);
+        rgb(cr, pal->lines[s->color]);
         plot(cr, f, s, py, ph, lo, hi);
     }
 
@@ -2106,7 +2194,7 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
     if (upss[ups].changes != NULL) {
         static const double dash[] = { 4, 3 };
 
-        cairo_set_source_rgb(cr, 0.92, 0.45, 0.05);
+        rgb(cr, pal->change);
         cairo_set_line_width(cr, 1.2);
         cairo_set_dash(cr, dash, 2, 0);
         for (j = 0; j < upss[ups].changes->len; j++) {
@@ -2155,11 +2243,10 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
                 continue;
             }
 
-            cairo_set_source_rgb(cr, palette[s->color][0],
-                                 palette[s->color][1], palette[s->color][2]);
+            rgb(cr, pal->lines[s->color]);
             cairo_rectangle(cr, x, y - 8, 9, 9);
             cairo_fill(cr);
-            cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
+            rgb(cr, pal->text);
             cairo_move_to(cr, x + 13, y);
             cairo_show_text(cr, buf);
             cairo_move_to(cr, x + 13 + namew + 6, y);
@@ -2168,7 +2255,7 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
         }
 
         if (pass == 0 && nlines > 0) {
-            cairo_set_source_rgba(cr, 1, 1, 1, 0.85);
+            cairo_set_source_rgba(cr, pal->bg[0], pal->bg[1], pal->bg[2], 0.85);
             cairo_rectangle(cr, x - 3, py + 4,
                             13 + namew + 6 + valw + 7, nlines * 16 + 1);
             cairo_fill(cr);
@@ -2176,7 +2263,7 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
     }
 
     /* Panel frame */
-    cairo_set_source_rgb(cr, 0.70, 0.73, 0.77);
+    rgb(cr, pal->frame);
     cairo_set_line_width(cr, 1);
     cairo_rectangle(cr, f->left + 0.5, round(py) + 0.5, f->right - f->left,
                     round(ph) - 1);
@@ -2205,7 +2292,8 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
     (void)data;
     width = gtk_widget_get_allocated_width(w);
     height = gtk_widget_get_allocated_height(w);
-    cairo_set_source_rgb(cr, 1, 1, 1);
+    pal = colorset();               /* the theme may have changed */
+    rgb(cr, pal->bg);
     cairo_paint(cr);
     cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
                            CAIRO_FONT_WEIGHT_NORMAL);
@@ -2234,7 +2322,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             ntitles++;
     }
     if (npanels == 0) {
-        cairo_set_source_rgb(cr, 0.4, 0.4, 0.4);
+        rgb(cr, pal->dim);
         cairo_move_to(cr, 20, 30);
         cairo_show_text(cr, "Tick a variable on the left to graph it.");
         return FALSE;
@@ -2265,9 +2353,9 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
                                CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
         cairo_move_to(cr, f.left, py + 16);
         if (upss[u].down != 0)
-            cairo_set_source_rgb(cr, 0.80, 0.0, 0.0);
+            rgb(cr, pal->alert);
         else
-            cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
+            rgb(cr, pal->text);
         cairo_show_text(cr, upss[u].label);
 
         /* Which device it is, after the name: maker and model, without the
@@ -2281,7 +2369,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
                                    CAIRO_FONT_WEIGHT_NORMAL);
             cairo_set_font_size(cr, 11);
-            cairo_set_source_rgb(cr, 0.45, 0.48, 0.52);
+            rgb(cr, pal->dim);
             cairo_show_text(cr, "   ");
             cairo_show_text(cr, model);
             g_free(model);
@@ -2307,7 +2395,8 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             if (mx < endx + 24)
                 mx = endx + 24;
             alpha = f.now % 2 == 0 ? 1.0 : 0.35;
-            cairo_set_source_rgba(cr, 0.80, 0.0, 0.0, alpha);
+            cairo_set_source_rgba(cr, pal->alert[0], pal->alert[1], pal->alert[2],
+                                  alpha);
             cairo_move_to(cr, mx, py + 16);
             cairo_show_text(cr, msg);
         }
@@ -2325,13 +2414,13 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
                 "waiting for the first reading";
 
             draw_bands(cr, &f, u, py, ph);
-            cairo_set_source_rgb(cr, 0.70, 0.73, 0.77);
+            rgb(cr, pal->frame);
             cairo_set_line_width(cr, 1);
             cairo_rectangle(cr, f.left + 0.5, round(py) + 0.5,
                             f.right - f.left, round(ph) - 1);
             cairo_stroke(cr);
             cairo_text_extents(cr, msg, &te);
-            cairo_set_source_rgb(cr, 0.55, 0.57, 0.60);
+            rgb(cr, pal->faint);
             cairo_move_to(cr, (f.left + f.right - te.x_advance) / 2,
                           py + ph / 2 + 4);
             cairo_show_text(cr, msg);
@@ -2358,7 +2447,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             tstep <= 600 ? 600 : tstep <= 900 ? 900 : 1800;
     else
         tstep = tstep <= 3600 ? 3600 : tstep <= 7200 ? 7200 : 10800;
-    cairo_set_source_rgb(cr, 0.35, 0.38, 0.42);
+    rgb(cr, pal->dim);
     for (tick = ceil((double)f.t0 / tstep) * tstep; tick <= f.now;
         tick += tstep) {
         tt = (time_t)tick;
@@ -2373,7 +2462,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
 
     /* The pointer's time */
     if (hovering) {
-        cairo_set_source_rgba(cr, 0.2, 0.2, 0.2, 0.5);
+        rgba(cr, pal->pointer);
         cairo_set_line_width(cr, 1);
         cairo_move_to(cr, round(hover_x) + 0.5, top);
         cairo_line_to(cr, round(hover_x) + 0.5, bottom);
@@ -2382,11 +2471,11 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
         localtime_r(&tt, &tm);
         strftime(tbuf, sizeof(tbuf), "%T", &tm);
         cairo_text_extents(cr, tbuf, &te);
-        cairo_set_source_rgb(cr, 1, 1, 1);
+        rgb(cr, pal->bg);
         cairo_rectangle(cr, hover_x - te.x_advance / 2 - 3, bottom + 5,
                         te.x_advance + 6, 16);
         cairo_fill(cr);
-        cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
+        rgb(cr, pal->text);
         cairo_move_to(cr, hover_x - te.x_advance / 2, bottom + 18);
         cairo_show_text(cr, tbuf);
     }
@@ -2689,6 +2778,14 @@ main(int argc, char *argv[])
     gtk_init(&argc, &argv);
     series = g_ptr_array_new();
     kf = load_conf(iflag, kflag, wflag);
+
+    /* A theme set in the config: GTK's dark variant for the sidebar too, if
+     * the GTK theme has one
+     */
+    if (theme != NULL)
+        g_object_set(gtk_settings_get_default(),
+                     "gtk-application-prefer-dark-theme",
+                     strcmp(theme, "dark") == 0, NULL);
 
     /* The history kept, in memory and in the files, and the window shown in
      * it.
