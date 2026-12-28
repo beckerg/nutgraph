@@ -28,8 +28,11 @@
  * With no ups given it graphs the UPSes of last time (see below), or, the
  * first time, every UPS that upsd on localhost knows.  Each reading asks upsd
  * for all of a UPS's variables (LIST VAR), so a variable ticked later shows
- * its history from the start.  The window holds up to 24 hours of readings,
- * in memory only.
+ * its history from the start.  The readings are kept for a day (-k: up to a
+ * week), in memory and in a CSV file per UPS and day under
+ * ~/.local/share/nutgraph/<ups>/, read back in at the next start: the graphs
+ * go on across restarts, with a gap for the time nutgraph wasn't running,
+ * and an outage keeps the time it began.  Files older than the history go.
  *
  * Each UPS gets a graph of its own, with one panel per unit: W and VA share a
  * panel, then %, V, A, Hz, temperature (converted to F) and times (converted
@@ -41,17 +44,19 @@
  * holding a variable ticked at start open by themselves.
  *
  * A UPS that doesn't answer (its host or upsd down, or upsd's driver lost it)
- * turns red with the time it went down, in the sidebar (the error in its
- * tooltip) and over its graph; its lines break there and its legend shows "-"
- * until it answers again, which it is asked every interval.  Each UPS has a
- * reader thread of its own, so one that doesn't answer doesn't hold up the
- * others.  A UPS not read yet gets a placeholder: its name over an empty panel.
+ * turns red with the time it went down (and the date, from the next day on),
+ * in the sidebar (the error in its tooltip) and over its graph; its lines
+ * break there and its legend shows "-" until it answers again, which it is
+ * asked every interval.  Each UPS has a reader thread of its own, so one that
+ * doesn't answer doesn't hold up the others.  A UPS not read yet gets a
+ * placeholder: its name over an empty panel.
  *
- * The UPSes, the variables ticked, the sections open, the interval, the time
- * window and the window's size are saved in ~/.config/nutgraph/nutgraph.conf
- * a second after each change and on closing, and come back at the next start;
- * a UPS list or -i, -v or -w on the command line beats the saved ones.  A UPS
- * starts folded unless it was left open.
+ * The UPSes, the variables ticked, the sections open, the interval, the
+ * history kept, the time window and the window's size and position are saved
+ * in ~/.config/nutgraph/nutgraph.conf a second after each change and on
+ * closing, and come back at the next start (the position only if it is still
+ * on a monitor); a UPS list or -i, -k, -v or -w on the command line beats the
+ * saved ones.  A UPS starts folded unless it was left open.
  */
 #include <sys/types.h>
 
@@ -68,7 +73,7 @@
 #include <gtk/gtk.h>
 
 #define NUT_PORT        3493
-#define HISTORY         (24 * 60 * 60)  /* seconds of readings kept */
+#define KEEPMAX         7               /* most days -k may keep */
 #define MAXUPS          16
 #define GRID_PX         30              /* least pixels between grid lines */
 #define GRID_MIN        4               /* least grid lines in a panel */
@@ -95,6 +100,10 @@ struct ups {
     GtkWidget          *box;
     GHashTable         *sections;   /* category -> its box */
     gint64              down;       /* unreachable since (s), 0 if not */
+    gint64              last_ok;    /* time of the last good reading */
+    FILE               *log;        /* today's history file, or NULL */
+    char                logday[16]; /* its date, YYYY-MM-DD */
+    GPtrArray          *loghdr;     /* the variables in its last header */
 };
 
 struct series {
@@ -134,6 +143,8 @@ static GtkWidget   *area;
 static GtkWidget   *mainwin, *mainpaned;
 static gboolean     vflag;                  /* -v given: it beats saved ticks */
 static char        *conf_path;
+static int          keep = 1;               /* -k: days of history kept */
+static gint64       history = 24 * 60 * 60; /* seconds of readings kept */
 static guint        save_pending;
 
 static const double palette[][3] = {
@@ -144,7 +155,8 @@ static const double palette[][3] = {
 };
 #define NCOLORS (sizeof(palette) / sizeof(palette[0]))
 
-static const int    windows[] = { 5, 10, 30, 60, 180, 360, 720, 1440 };
+static const int    windows[] = { 5, 10, 30, 60, 180, 360, 720, 1440, 2880, 4320,
+                              10080 };
 #define NWINDOWS        (sizeof(windows) / sizeof(windows[0]))
 
 static void
@@ -154,6 +166,7 @@ usage(void)
     printf("usage: %s -h\n", progname);
     printf("-h          print this help list\n");
     printf("-i secs     seconds between readings (default: %d)\n", interval);
+    printf("-k days     days of history kept, 1 to %d (default: %d)\n", KEEPMAX, keep);
     printf("-v vars     variables ticked at start (default: ups.realpower,ups.power)\n");
     printf("-w mins     minutes of history shown (default: %d)\n", window);
     printf("\n");
@@ -409,17 +422,21 @@ save_conf(void)
     gpointer cat, box;
     GError *error = NULL;
     char *dir, *group;
-    gint width, height;
+    gint width, height, x, y;
     guint i;
     int u;
 
     kf = g_key_file_new();
     g_key_file_set_integer(kf, "nutgraph", "interval",
                            g_atomic_int_get(&interval));
+    g_key_file_set_integer(kf, "nutgraph", "keep", keep);
     g_key_file_set_integer(kf, "nutgraph", "window", window);
     gtk_window_get_size(GTK_WINDOW(mainwin), &width, &height);
     g_key_file_set_integer(kf, "nutgraph", "width", width);
     g_key_file_set_integer(kf, "nutgraph", "height", height);
+    gtk_window_get_position(GTK_WINDOW(mainwin), &x, &y);
+    g_key_file_set_integer(kf, "nutgraph", "x", x);
+    g_key_file_set_integer(kf, "nutgraph", "y", y);
     g_key_file_set_integer(kf, "nutgraph", "sidebar",
                            gtk_paned_get_position(GTK_PANED(mainpaned)));
     specs = g_ptr_array_new();
@@ -522,11 +539,33 @@ closing(GtkWidget *w, GdkEvent *ev, gpointer data)
     return FALSE;
 }
 
-/* Read the saved defaults.  Command-line arguments beat them: -i, -w and -v,
- * and a UPS list replaces the saved one.
+/* Whether a saved window position is still on one of the monitors, with room
+ * for at least the title bar: a monitor may be gone or smaller since.  If
+ * not, the window manager places the window.
+ */
+static gboolean
+on_screen(int x, int y)
+{
+    GdkDisplay *display = gdk_display_get_default();
+    GdkRectangle r;
+    int m, n;
+
+    n = display != NULL ? gdk_display_get_n_monitors(display) : 0;
+    for (m = 0; m < n; m++) {
+        gdk_monitor_get_geometry(gdk_display_get_monitor(display, m), &r);
+        if (x >= r.x && x + 100 <= r.x + r.width &&
+            y >= r.y && y + 50 <= r.y + r.height)
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/* Read the saved defaults.  Command-line arguments beat them: -i, -k, -w and
+ * -v, and a UPS list replaces the saved one.
  */
 static GKeyFile *
-load_conf(gboolean iflag, gboolean wflag)
+load_conf(gboolean iflag, gboolean kflag, gboolean wflag)
 {
     GKeyFile *kf;
     int v;
@@ -541,8 +580,11 @@ load_conf(gboolean iflag, gboolean wflag)
     if (!iflag && (v = g_key_file_get_integer(kf, "nutgraph", "interval",
         NULL)) >= 1 && v <= 3600)
         interval = v;
+    if (!kflag && (v = g_key_file_get_integer(kf, "nutgraph", "keep",
+        NULL)) >= 1 && v <= KEEPMAX)
+        keep = v;
     if (!wflag && (v = g_key_file_get_integer(kf, "nutgraph", "window",
-        NULL)) >= 1 && v <= HISTORY / 60)
+        NULL)) >= 1 && v <= 7 * 24 * 60)
         window = v;
     return kf;
 }
@@ -669,7 +711,24 @@ find_series(int ups, const char *var)
     return s;
 }
 
-/* Add a reading to a series, and drop the ones older than HISTORY.
+/* When a UPS went down, for "down since ...": the time, and the date too
+ * once it is no longer today.
+ */
+static void
+fmt_since(char *buf, size_t len, gint64 since)
+{
+    struct tm tm, now;
+    time_t t = (time_t)since, n = time(NULL);
+
+    localtime_r(&t, &tm);
+    localtime_r(&n, &now);
+    if (tm.tm_year == now.tm_year && tm.tm_yday == now.tm_yday)
+        strftime(buf, len, "%T", &tm);
+    else
+        strftime(buf, len, "%b %e %T", &tm);
+}
+
+/* Add a reading to a series, and drop the ones older than the history.
  */
 static void
 append(struct series *s, gint64 t, double v)
@@ -680,7 +739,7 @@ append(struct series *s, gint64 t, double v)
     g_array_append_val(s->v, v);
 
     for (drop = 0; drop < s->t->len &&
-         g_array_index(s->t, gint64, drop) < t - HISTORY; drop++)
+         g_array_index(s->t, gint64, drop) < t - history; drop++)
         ;
     if (drop > 0) {
         g_array_remove_range(s->t, 0, drop);
@@ -688,19 +747,248 @@ append(struct series *s, gint64 t, double v)
     }
 }
 
+/* The history files: one CSV file per UPS and day, under
+ * ~/.local/share/nutgraph/<ups>/YYYY-MM-DD.csv.  A header line names the
+ * variables ("time,battery.charge,..."), and each reading is a line of the
+ * time and their values (empty when a reading lacks one).  A new header
+ * line comes whenever a UPS's set of variables changes.  "time,DOWN,error"
+ * marks the start of an outage and "time,START" a start of nutgraph, which
+ * is a gap too: nobody read the UPS while nutgraph wasn't running.
+ */
+static char *
+log_dir(const struct ups *u)
+{
+    return g_build_filename(g_get_user_data_dir(), "nutgraph", u->spec, NULL);
+}
+
+/* Open today's file for a UPS, if it isn't already: at the first write and
+ * after midnight.  Also deletes the files that fell out of the history.
+ */
+static FILE *
+log_file(struct ups *u, gint64 now)
+{
+    char day[16], *dir, *path, keepday[16];
+    const char *name;
+    struct tm tm;
+    time_t t = (time_t)now;
+    GDir *gd;
+
+    localtime_r(&t, &tm);
+    strftime(day, sizeof(day), "%F", &tm);
+    if (u->log != NULL && strcmp(day, u->logday) == 0)
+        return u->log;
+
+    if (u->log != NULL)
+        fclose(u->log);
+    u->log = NULL;
+    if (u->loghdr != NULL)
+        g_ptr_array_set_size(u->loghdr, 0);
+
+    dir = log_dir(u);
+    g_mkdir_with_parents(dir, 0755);
+    path = g_strdup_printf("%s/%s.csv", dir, day);
+    u->log = fopen(path, "a");
+    if (u->log == NULL)
+        warn("%s", path);
+    g_free(path);
+    snprintf(u->logday, sizeof(u->logday), "%s", day);
+
+    /* Files named for a day before the history began go, keeping at least
+     * yesterday's.
+     */
+    t = (time_t)(now - (gint64)(keep + 1) * 24 * 60 * 60);
+    localtime_r(&t, &tm);
+    strftime(keepday, sizeof(keepday), "%F", &tm);
+    gd = g_dir_open(dir, 0, NULL);
+    while (gd != NULL && (name = g_dir_read_name(gd)) != NULL) {
+        if (strlen(name) == 14 && g_str_has_suffix(name, ".csv") &&
+            strncmp(name, keepday, 10) < 0) {
+            path = g_build_filename(dir, name, NULL);
+            unlink(path);
+            g_free(path);
+        }
+    }
+    if (gd != NULL)
+        g_dir_close(gd);
+    g_free(dir);
+
+    return u->log;
+}
+
+static void
+log_reading(struct ups *u, const struct reading *r)
+{
+    struct pair *p;
+    gboolean same;
+    FILE *fp;
+    guint i;
+
+    fp = log_file(u, r->t);
+    if (fp == NULL)
+        return;
+
+    if (u->loghdr == NULL)
+        u->loghdr = g_ptr_array_new_with_free_func(g_free);
+    same = u->loghdr->len == r->pairs->len;
+    for (i = 0; same && i < r->pairs->len; i++) {
+        p = g_ptr_array_index(r->pairs, i);
+        same = strcmp(g_ptr_array_index(u->loghdr, i), p->var) == 0;
+    }
+    if (!same) {
+        g_ptr_array_set_size(u->loghdr, 0);
+        fprintf(fp, "time");
+        for (i = 0; i < r->pairs->len; i++) {
+            p = g_ptr_array_index(r->pairs, i);
+            g_ptr_array_add(u->loghdr, g_strdup(p->var));
+            fprintf(fp, ",%s", p->var);
+        }
+        fprintf(fp, "\n");
+    }
+
+    fprintf(fp, "%jd", (intmax_t)r->t);
+    for (i = 0; i < r->pairs->len; i++) {
+        p = g_ptr_array_index(r->pairs, i);
+        fprintf(fp, ",%.10g", p->val);
+    }
+    fprintf(fp, "\n");
+    fflush(fp);
+}
+
+static void
+log_mark(struct ups *u, gint64 t, const char *what, const char *err)
+{
+    FILE *fp;
+    char *e;
+
+    fp = log_file(u, t);
+    if (fp == NULL)
+        return;
+
+    if (err != NULL) {
+        e = g_strdelimit(g_strdup(err), ",\n", ';');
+        fprintf(fp, "%jd,%s,%s\n", (intmax_t)t, what, e);
+        g_free(e);
+    } else {
+        fprintf(fp, "%jd,%s\n", (intmax_t)t, what);
+    }
+    fflush(fp);
+}
+
+/* A gap in each of a UPS's variables (NaN): the lines break there and the
+ * legend shows "-".  Once per gap.
+ */
+static void
+gap_all(int ups, gint64 t)
+{
+    struct series *s;
+    double gap = NAN;
+    guint i;
+
+    for (i = 0; i < series->len; i++) {
+        s = g_ptr_array_index(series, i);
+        if (s->ups == ups && s->v->len > 0 &&
+            !isnan(g_array_index(s->v, double, s->v->len - 1)))
+            append(s, t, gap);
+    }
+}
+
+/* Read a UPS's history back in at start, from the files of the days the
+ * history covers, oldest first.
+ */
+static void
+load_history(int ups)
+{
+    struct ups *u = &upss[ups];
+    char *dir, *path, day[16], **f, *line = NULL;
+    GPtrArray *hdr;
+    gint64 now, t0, t;
+    size_t cap = 0;
+    struct tm tm;
+    time_t tt;
+    FILE *fp;
+    int d;
+    guint i;
+
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    t0 = now - history;
+    dir = log_dir(u);
+    hdr = g_ptr_array_new_with_free_func(g_free);
+
+    for (d = keep + 1; d >= 0; d--) {
+        tt = (time_t)(now - (gint64)d * 24 * 60 * 60);
+        localtime_r(&tt, &tm);
+        strftime(day, sizeof(day), "%F", &tm);
+        path = g_strdup_printf("%s/%s.csv", dir, day);
+        fp = fopen(path, "r");
+        g_free(path);
+        if (fp == NULL)
+            continue;
+
+        g_ptr_array_set_size(hdr, 0);
+        while (getline(&line, &cap, fp) > 0) {
+            g_strchomp(line);
+            f = g_strsplit(line, ",", -1);
+            if (f[0] == NULL) {
+                g_strfreev(f);
+                continue;
+            }
+
+            if (strcmp(f[0], "time") == 0) {
+                g_ptr_array_set_size(hdr, 0);
+                for (i = 1; f[i] != NULL; i++)
+                    g_ptr_array_add(hdr, g_strdup(f[i]));
+                g_strfreev(f);
+                continue;
+            }
+
+            t = g_ascii_strtoll(f[0], NULL, 10);
+            if (t < t0 || t > now) {
+                g_strfreev(f);
+                continue;
+            }
+
+            if (f[1] != NULL && (strcmp(f[1], "DOWN") == 0 ||
+                                 strcmp(f[1], "START") == 0)) {
+                gap_all(ups, t);
+                if (strcmp(f[1], "DOWN") == 0 && u->down == 0)
+                    u->down = u->last_ok != 0 ? u->last_ok : t;
+                g_strfreev(f);
+                continue;
+            }
+
+            for (i = 1; f[i] != NULL && i - 1 < hdr->len; i++)
+                if (*f[i] != '\0')
+                    append(find_series(ups, g_ptr_array_index(hdr, i - 1)), t,
+                           g_ascii_strtod(f[i], NULL));
+            u->last_ok = t;
+            u->down = 0;
+            g_strfreev(f);
+        }
+        fclose(fp);
+    }
+
+    free(line);
+    g_ptr_array_free(hdr, TRUE);
+    g_free(dir);
+
+    /* nutgraph wasn't running from the last line until now: a gap */
+    gap_all(ups, now);
+    log_mark(u, now, "START", NULL);
+}
+
 static gboolean
 store(gpointer data)
 {
     struct reading *r = data;
     struct ups *u = &upss[r->ups];
-    struct series *s;
     struct pair *p;
-    char when[16], since[16], *text;
-    double gap = NAN;
+    char when[16], since[32], *text;
     guint i;
     struct tm tm;
     time_t t;
 
+    if (r->err == NULL)
+        log_reading(u, r);
     for (i = 0; i < r->pairs->len; i++) {
         p = g_ptr_array_index(r->pairs, i);
         append(find_series(r->ups, p->var), r->t, p->val);
@@ -708,29 +996,26 @@ store(gpointer data)
         g_free(p);
     }
 
-    /* A failed reading marks a gap (NaN) in each of the UPS's variables, once
-     * per outage: the lines break there and the legend shows "-".
+    /* A failed reading marks a gap in each of the UPS's variables, and the
+     * start of the outage in its history file.  The UPS has been down since
+     * its last good reading, if there was one (maybe before a restart).
      */
     if (r->err != NULL) {
-        for (i = 0; i < series->len; i++) {
-            s = g_ptr_array_index(series, i);
-            if (s->ups == r->ups && s->v->len > 0 &&
-                !isnan(g_array_index(s->v, double, s->v->len - 1)))
-                append(s, r->t, gap);
+        gap_all(r->ups, r->t);
+        if (u->down == 0) {
+            u->down = u->last_ok != 0 ? u->last_ok : r->t;
+            log_mark(u, r->t, "DOWN", r->err);
         }
-        if (u->down == 0)
-            u->down = r->t;
     } else {
         u->down = 0;
+        u->last_ok = r->t;
     }
 
     t = (time_t)r->t;
     localtime_r(&t, &tm);
     strftime(when, sizeof(when), "%T", &tm);
     if (r->err != NULL) {
-        t = (time_t)u->down;
-        localtime_r(&t, &tm);
-        strftime(since, sizeof(since), "%T", &tm);
+        fmt_since(since, sizeof(since), u->down);
         text = g_markup_printf_escaped("<span foreground=\"#cc0000\"><b>%s</b>\n"
                                        "<small>down since %s</small></span>",
                                        u->label, since);
@@ -895,7 +1180,8 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
     double namew, valw;
     gint64 t;
     guint i, j;
-    int n, minsteps, maxsteps, nlines, pass;
+    int n, minsteps, maxsteps, nlines, pass, cnt, col = 0, pcol;
+    double px, ymin, ymax, ylast;
 
     /* The range of the visible readings */
     lo = HUGE_VAL;
@@ -978,24 +1264,66 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
             continue;
         cairo_set_source_rgb(cr, palette[s->color][0],
                              palette[s->color][1], palette[s->color][2]);
+
+        /* More readings than pixels (a long window): the readings that fall
+         * in the same pixel column are drawn as one vertical stroke from
+         * their lowest to their highest, so the path stays as long as the
+         * plot is wide and the spikes still show.
+         */
         n = 0;
-        for (j = 0; j < s->t->len; j++) {
-            t = g_array_index(s->t, gint64, j);
-            if (t < f->t0 && (j + 1 >= s->t->len ||
-                g_array_index(s->t, gint64, j + 1) < f->t0))
-                continue;
-            if (isnan(g_array_index(s->v, double, j))) {
+        cnt = 0;
+        pcol = -1;
+        px = ymin = ymax = ylast = 0;
+        for (j = 0; j <= s->t->len; j++) {
+            gboolean gap = FALSE, flush;
+
+            if (j < s->t->len) {
+                t = g_array_index(s->t, gint64, j);
+                if (t < f->t0 && (j + 1 >= s->t->len ||
+                    g_array_index(s->t, gint64, j + 1) < f->t0))
+                    continue;
+                gap = isnan(g_array_index(s->v, double, j));
+                if (!gap) {
+                    x = f->left + (double)(t - f->t0) / (f->now - f->t0) *
+                        (f->right - f->left);
+                    v = convert(s, g_array_index(s->v, double, j));
+                    y = py + ph - 10 - (v - lo) / (hi - lo) * (ph - 24);
+                    col = (int)x;
+                }
+            }
+
+            /* Finish the column before: at a gap, a new column or the end */
+            flush = j == s->t->len || gap || col != pcol;
+            if (flush && cnt > 1) {
+                cairo_line_to(cr, px, ymin);
+                cairo_line_to(cr, px, ymax);
+                cairo_line_to(cr, px, ylast);
+            }
+            if (j == s->t->len)
+                break;
+            if (gap) {
                 n = 0;              /* a gap: start a new line after it */
+                cnt = 0;
+                pcol = -1;
                 continue;
             }
-            x = f->left + (double)(t - f->t0) / (f->now - f->t0) *
-                (f->right - f->left);
-            v = convert(s, g_array_index(s->v, double, j));
-            y = py + ph - 10 - (v - lo) / (hi - lo) * (ph - 24);
+
+            if (col == pcol) {
+                ymin = MIN(ymin, y);
+                ymax = MAX(ymax, y);
+                ylast = y;
+                cnt++;
+                continue;
+            }
+
             if (n++ == 0)
                 cairo_move_to(cr, x, y);
             else
                 cairo_line_to(cr, x, y);
+            pcol = col;
+            px = x;
+            ymin = ymax = ylast = y;
+            cnt = 1;
         }
         cairo_stroke(cr);
     }
@@ -1143,12 +1471,9 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
                                CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
         cairo_move_to(cr, f.left, py + 16);
         if (upss[u].down != 0) {
-            char title[96], since[16];
-            struct tm dtm;
-            time_t dt = (time_t)upss[u].down;
+            char title[112], since[32];
 
-            localtime_r(&dt, &dtm);
-            strftime(since, sizeof(since), "%T", &dtm);
+            fmt_since(since, sizeof(since), upss[u].down);
             snprintf(title, sizeof(title), "%s: down since %s", upss[u].label,
                      since);
             cairo_set_source_rgb(cr, 0.80, 0.0, 0.0);
@@ -1344,17 +1669,18 @@ main(int argc, char *argv[])
 {
     GtkWidget *win, *paned, *side, *scroll, *list, *grid, *spin, *combo;
     GKeyFile *kf;
-    gboolean iflag = FALSE, wflag = FALSE;
+    gboolean iflag = FALSE, kflag = FALSE, wflag = FALSE;
     char buf[32], **specs;
-    unsigned w;
-    int ch, i, width, height, sidebar;
+    unsigned w, nwin;
+    int ch, i, width, height, sidebar, x, y;
+    gboolean placed = FALSE;
 
     progname = strrchr(argv[0], '/');
     progname = progname ? progname + 1 : argv[0];
 
     preset = g_strsplit("ups.realpower,ups.power", ",", -1);
 
-    while ((ch = getopt(argc, argv, ":hi:v:w:")) != -1) {
+    while ((ch = getopt(argc, argv, ":hi:k:v:w:")) != -1) {
         switch (ch) {
         case 'h':
             usage();
@@ -1367,6 +1693,14 @@ main(int argc, char *argv[])
             iflag = TRUE;
             break;
 
+        case 'k':
+            keep = atoi(optarg);
+            if (keep < 1 || keep > KEEPMAX)
+                errx(EX_USAGE, "invalid history -k %s (1 to %d days)", optarg,
+                     KEEPMAX);
+            kflag = TRUE;
+            break;
+
         case 'v':
             g_strfreev(preset);
             preset = g_strsplit(optarg, ",", -1);
@@ -1375,9 +1709,9 @@ main(int argc, char *argv[])
 
         case 'w':
             window = atoi(optarg);
-            if (window < 1 || window > HISTORY / 60)
+            if (window < 1 || window > KEEPMAX * 24 * 60)
                 errx(EX_USAGE, "invalid window -w %s (1 to %d minutes)", optarg,
-                     HISTORY / 60);
+                     KEEPMAX * 24 * 60);
             wflag = TRUE;
             break;
 
@@ -1393,7 +1727,14 @@ main(int argc, char *argv[])
 
     gtk_init(&argc, &argv);
     series = g_ptr_array_new();
-    kf = load_conf(iflag, wflag);
+    kf = load_conf(iflag, kflag, wflag);
+
+    /* The history kept, in memory and in the files, and the window shown in
+     * it.
+     */
+    history = (gint64)keep * 24 * 60 * 60;
+    if (window > keep * 24 * 60)
+        window = keep * 24 * 60;
     specs = argc == 0 && kf != NULL ?
         g_key_file_get_string_list(kf, "nutgraph", "ups", NULL, NULL) : NULL;
     if (argc > 0)
@@ -1419,12 +1760,20 @@ main(int argc, char *argv[])
             height = ch;
         sidebar = g_key_file_get_integer(kf, "nutgraph", "sidebar",
                                          NULL);
+        if (g_key_file_has_key(kf, "nutgraph", "x", NULL) &&
+            g_key_file_has_key(kf, "nutgraph", "y", NULL)) {
+            x = g_key_file_get_integer(kf, "nutgraph", "x", NULL);
+            y = g_key_file_get_integer(kf, "nutgraph", "y", NULL);
+            placed = on_screen(x, y);
+        }
         g_key_file_free(kf);
     }
 
     mainwin = win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(win), "nutgraph");
     gtk_window_set_default_size(GTK_WINDOW(win), width, height);
+    if (placed)
+        gtk_window_move(GTK_WINDOW(win), x, y);
     g_signal_connect(win, "delete-event", G_CALLBACK(closing), NULL);
     g_signal_connect(win, "destroy", G_CALLBACK(gtk_main_quit), NULL);
 
@@ -1451,14 +1800,18 @@ main(int argc, char *argv[])
     gtk_grid_attach(GTK_GRID(grid), gtk_label_new("s"), 2, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Show"), 0, 1, 1, 1);
     combo = gtk_combo_box_text_new();
-    for (w = 0; w < NWINDOWS; w++) {
-        if (windows[w] < 60)
-            snprintf(buf, sizeof(buf), "%d min", windows[w]);
+    /* The windows that fit in the history kept (-k) */
+    for (nwin = 0; nwin < NWINDOWS && windows[nwin] <= keep * 24 * 60; nwin++) {
+        w = windows[nwin];
+        if (w < 60)
+            snprintf(buf, sizeof(buf), "%u min", w);
+        else if (w <= 24 * 60)
+            snprintf(buf, sizeof(buf), "%u h", w / 60);
         else
-            snprintf(buf, sizeof(buf), "%d h", windows[w] / 60);
+            snprintf(buf, sizeof(buf), "%u d", w / (24 * 60));
         gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), buf);
     }
-    for (w = 0; w + 1 < NWINDOWS && windows[w] < window; w++)
+    for (w = 0; w + 1 < nwin && windows[w] < window; w++)
         ;
     window = windows[w];
     gtk_combo_box_set_active(GTK_COMBO_BOX(combo), (gint)w);
@@ -1507,6 +1860,10 @@ main(int argc, char *argv[])
         gtk_paned_set_position(GTK_PANED(paned), sidebar);
     gtk_widget_show_all(win);
     g_timeout_add_seconds(1, tick, NULL);
+
+    /* The history of last time, from the files, before the first reading */
+    for (i = 0; i < nups; i++)
+        load_history(i);
 
     /* One reader thread per UPS, so a host that doesn't answer doesn't
      * hold up the readings of the others.

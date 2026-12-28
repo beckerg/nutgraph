@@ -10,6 +10,7 @@
 .Sh SYNOPSIS
 .Nm
 .Op Fl i Ar secs
+.Op Fl k Ar days
 .Op Fl v Ar var Ns Op , Ns Ar var ...
 .Op Fl w Ar mins
 .Op Ar ups Ns Oo @ Ns Ar host Ns Oo : Ns Ar port Oc Oc ...
@@ -43,13 +44,18 @@ A UPS and its sections open and close with a click; tick a variable to graph
 it.
 Every reading fetches all of a UPS's numeric variables, so a variable ticked
 later shows its history from the start.
-Up to 24 hours of readings are kept, in memory only.
+The readings are kept for a day, or as many days as
+.Fl k
+says, in memory and in a history file per UPS and day, which
+.Nm
+reads back in at the next start: the graphs go on across restarts, with a
+gap for the time it was not running, and an outage keeps the time it began.
 .Pp
 A UPS that does not answer, because its host or
 .Xr upsd 8
 is down or its driver lost the UPS, turns red in the sidebar and over its
-graph, with the time it went down; the error itself shows when the pointer
-rests on its name.
+graph, with the time it went down, and the date too from the next day on;
+the error itself shows when the pointer rests on its name.
 Its lines break there and its legend shows a dash until it answers again;
 .Nm
 asks it every interval.
@@ -66,13 +72,17 @@ Print the usage and exit.
 Seconds between readings, 1 to 3600
 .Pq default 10 .
 It can also be changed in the window.
+.It Fl k Ar days
+Days of history kept, 1 to 7
+.Pq default 1 .
+The time window offers as many days as are kept.
 .It Fl v Ar vars
 Variables ticked at start, separated by commas
 .Pq default Li ups.realpower,ups.power .
 .It Fl w Ar mins
 Minutes of history shown
 .Pq default 60 .
-The window offers 5 minutes to 24 hours.
+The window offers 5 minutes up to the history kept.
 .El
 .Pp
 Each
@@ -94,17 +104,32 @@ on localhost knows.
 .Sh FILES
 .Bl -tag -width "~/.config/nutgraph/nutgraph.conf"
 .It Pa ~/.config/nutgraph/nutgraph.conf
-The UPSes, the variables ticked, the sections open, the interval, the time
-window and the window's size.
+The UPSes, the variables ticked, the sections open, the interval, the
+history kept, the time window and the window's size and position
+(the position only if it is still on a monitor).
 .Nm
 saves them a second after each change and when its window closes, and
 restores them at the next start.
 A UPS list or
 .Fl i ,
+.Fl k ,
 .Fl v
 or
 .Fl w
 on the command line overrides the saved values.
+.It Pa ~/.local/share/nutgraph/ Ns Ar ups Ns Pa / Ns Ar YYYY-MM-DD Ns Pa .csv
+The readings of a UPS on a day.
+A header line names the variables
+.Pq Li time,battery.charge,... ,
+then each reading is a line of the time
+.Pq seconds since the epoch
+and the values.
+.Li DOWN
+marks the start of an outage, with the error, and
+.Li START
+a start of
+.Nm .
+Files older than the history kept are deleted.
 .El
 .Sh EXAMPLES
 Graph the local UPS

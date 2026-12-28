@@ -6,10 +6,11 @@ nutgraph graphs the readings of one or more UPSes live, in a window: watts, volt
 
 - Several UPSes at once, each with a graph of its own, and one panel per unit inside it (W and VA together, then %, V, A, Hz, temperature in °F, times in minutes).
 - The same color for the same variable in every UPS's graph.
-- Readings every 1 to 3600 seconds, shown over 5 minutes to 24 hours; both can be changed in the window.
+- Readings every 1 to 3600 seconds, shown over 5 minutes up to the history kept (a day, or up to a week with `-k`); both can be changed in the window.
+- A history file per UPS and day (CSV, in `~/.local/share/nutgraph/`), read back in at start: the graphs go on across restarts, and an outage keeps the time it began. The files also open in a spreadsheet or gnuplot.
 - A sidebar with each UPS and its variables in sections by category (battery, input, output, ups...), each opened with a click; tick a variable to graph it. Every reading fetches all of a UPS's numeric variables, so a variable ticked later shows its history from the start.
 - The legend shows the latest values, or the values under the pointer.
-- The UPSes, the variables ticked, the open sections, the interval, the time window and the window's size are saved in `~/.config/nutgraph/nutgraph.conf` and come back at the next start.
+- The UPSes, the variables ticked, the open sections, the interval, the history kept, the time window and the window's size and position are saved in `~/.config/nutgraph/nutgraph.conf` and come back at the next start.
 - It talks NUT's network protocol to `upsd` directly, with a reader thread per UPS: no `upsc` processes.
 - A UPS that stops answering turns red with the time it went down, its lines break at the gap and its legend shows "-"; it is asked again every interval and picks up by itself when it's back.
 
@@ -27,7 +28,7 @@ nutgraph graphs the readings of one or more UPSes live, in a window: watts, volt
 
 ## Usage
 
-    nutgraph [-i secs] [-v var[,var...]] [-w mins] [ups[@host[:port]] ...]
+    nutgraph [-i secs] [-k days] [-v var[,var...]] [-w mins] [ups[@host[:port]] ...]
 
 For example, the local UPS `eaton5s` and the UPS `cp1500` on host `gw`, every 5 seconds:
 
