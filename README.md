@@ -2,6 +2,8 @@
 
 nutgraph graphs the readings of one or more UPSes live, in a window: watts, volt-amperes, load, voltages, battery charge, runtime, temperatures, anything numeric the UPS reports. It reads them from [Network UPS Tools](https://networkupstools.org/) (NUT), so it works with every UPS that NUT supports, from any vendor, on the local machine or on other hosts, side by side.
 
+![nutgraph with four UPSes over three hours: one down, with a red band, and grey stripes where nutgraph was restarted](screenshot.png)
+
 ## Features
 
 - Several UPSes at once, each with a graph of its own, and one panel per unit inside it (W and VA together, then %, V, A, Hz, temperature in °F, times in minutes).
