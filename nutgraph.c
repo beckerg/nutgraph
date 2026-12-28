@@ -173,6 +173,7 @@ static gint         interval = 10;          /* seconds, atomic */
 static int          window = 60;            /* minutes */
 static GHashTable  *colors;                 /* variable -> color + 1 */
 static double       hover_x = -1;
+static int          bandpct = 85;      /* outage bands: % of a panel's height */
 static GtkWidget   *area;
 static GtkWidget   *mainwin, *mainpaned;
 static gboolean     vflag;                  /* -v given: it beats saved ticks */
@@ -497,6 +498,7 @@ save_conf(void)
                            g_atomic_int_get(&interval));
     g_key_file_set_integer(kf, "nutgraph", "keep", keep);
     g_key_file_set_integer(kf, "nutgraph", "window", window);
+    g_key_file_set_integer(kf, "nutgraph", "bands", bandpct);
     gtk_window_get_size(GTK_WINDOW(mainwin), &width, &height);
     g_key_file_set_integer(kf, "nutgraph", "width", width);
     g_key_file_set_integer(kf, "nutgraph", "height", height);
@@ -673,6 +675,9 @@ load_conf(gboolean iflag, gboolean kflag, gboolean wflag)
     if (!wflag && (v = g_key_file_get_integer(kf, "nutgraph", "window",
         NULL)) >= 1 && v <= 7 * 24 * 60)
         window = v;
+    if ((v = g_key_file_get_integer(kf, "nutgraph", "bands", NULL)) >= 10 &&
+        v <= 100)
+        bandpct = v;
     return kf;
 }
 
@@ -1505,9 +1510,10 @@ struct frame {
 
 /* A UPS's outages as bands across a panel, behind its lines: light red where
  * the UPS didn't answer (a fact: nutgraph was looking), hatched grey where
- * nutgraph wasn't running (unknown: nobody was).  They reach halfway from the
- * top and bottom grid lines to the panel's frame.  The hatching is anchored
- * to the time axis, so it moves along with its band.
+ * nutgraph wasn't running (unknown: nobody was).  They fill bandpct
+ * percent of the panel's height, centered ("bands" in the config, 10 to
+ * 100).  The hatching is anchored to the time axis, so it moves along with
+ * its band.
  */
 static void
 draw_bands(cairo_t *cr, const struct frame *f, int ups, double py, double ph)
@@ -1518,8 +1524,8 @@ draw_bands(cairo_t *cr, const struct frame *f, int ups, double py, double ph)
 
     if (upss[ups].spans == NULL)
         return;
-    top = py + 14 / 2;              /* the top grid line is 14 down */
-    bottom = py + ph - 10 / 2;      /* the bottom one 10 up */
+    top = py + ph * (100 - bandpct) / 200.0;
+    bottom = py + ph - ph * (100 - bandpct) / 200.0;
     scale = (f->right - f->left) / (double)(f->now - f->t0);
     phase = fmod(f->left - (double)f->t0 * scale, HATCH);
     if (phase < 0)
