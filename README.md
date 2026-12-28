@@ -18,7 +18,7 @@ nutgraph graphs the readings of one or more UPSes live, in a window: watts, volt
 
 ## Requirements
 
-- GTK 3 and `pkg-config`
+- GTK 3 and `pkg-config`: `pkg install gtk3 pkgconf` on FreeBSD, `dnf install gtk3-devel` on Fedora
 - A NUT `upsd` to read from; reading needs no login. For a UPS on another host, its `upsd` has to listen on an address you can reach (`LISTEN` in `upsd.conf`).
 
 ## Building
@@ -26,7 +26,7 @@ nutgraph graphs the readings of one or more UPSes live, in a window: watts, volt
     make
     make install
 
-`make install` puts the program in `/usr/local/bin`, the man page in `/usr/local/share/man/man1` and a desktop entry in `/usr/local/share/applications`; set `PREFIX` (and `DESTDIR` for staging) to change that. The Makefile works with BSD make and GNU make 4.0 or later. Written on FreeBSD; it should build anywhere GTK 3 does.
+`make install` puts the program in `/usr/local/bin`, the man page in `/usr/local/share/man/man1` and a desktop entry in `/usr/local/share/applications`; set `PREFIX` (and `DESTDIR` for staging) to change that. The Makefile works with BSD make and GNU make 4.0 or later. Written on FreeBSD (clang) and tested on Fedora 44 (gcc); it should build anywhere GTK 3 does.
 
 ## Usage
 

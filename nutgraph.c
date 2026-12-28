@@ -1634,7 +1634,7 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
 {
     struct series *s;
     cairo_text_extents_t te;
-    double lo, hi, step, v, x, y;
+    double lo, hi, step, v, x, y = 0;
     char buf[64], vbuf[32], nbuf[16];
     double vlo, vhi;
     double namew, valw;
