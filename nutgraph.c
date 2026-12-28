@@ -2243,6 +2243,70 @@ tick(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
+/* The interval as text in its box: the seconds and their unit, "2 s".
+ */
+static gboolean
+interval_output(GtkSpinButton *b, gpointer data)
+{
+    char buf[16];
+
+    (void)data;
+    snprintf(buf, sizeof(buf), "%d s", gtk_spin_button_get_value_as_int(b));
+    gtk_entry_set_text(GTK_ENTRY(b), buf);
+    return TRUE;
+}
+
+/* The interval typed in: a number, seconds unless followed by m or h (for
+ * minutes or hours; "s", "sec", "min" and the like work too).
+ */
+static gint
+interval_input(GtkSpinButton *b, gdouble *value, gpointer data)
+{
+    const char *text = gtk_entry_get_text(GTK_ENTRY(b));
+    char *end;
+    double v;
+
+    (void)data;
+    v = g_ascii_strtod(text, &end);
+    if (end == text)
+        return GTK_INPUT_ERROR;
+    while (isspace((unsigned char)*end))
+        end++;
+    switch (g_ascii_tolower(*end)) {
+    case 'h':
+        v *= 60;
+        /* FALLTHROUGH */
+    case 'm':
+        v *= 60;
+        break;
+    case 's':
+    case '\0':
+        break;
+    default:
+        return GTK_INPUT_ERROR;
+    }
+    while (g_ascii_isalpha(*end))
+        end++;
+    while (isspace((unsigned char)*end))
+        end++;
+    if (*end != '\0')
+        return GTK_INPUT_ERROR;
+
+    *value = v;
+    return TRUE;
+}
+
+/* A label for a control in the sidebar, flush left.
+ */
+static GtkWidget *
+side_label(const char *text)
+{
+    GtkWidget *l = gtk_label_new(text);
+
+    gtk_widget_set_halign(l, GTK_ALIGN_START);
+    return l;
+}
+
 static void
 interval_changed(GtkSpinButton *b, gpointer data)
 {
@@ -2455,18 +2519,22 @@ main(int argc, char *argv[])
     grid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
     gtk_grid_set_column_spacing(GTK_GRID(grid), 6);
-    /* "Every" and "Show" on the left; the interval and the time window share
-     * one column, so they come out the same width.
+    /* "Interval", "Range" and "Style" on the left; the controls share one
+     * column, so they come out the same width, no wider than the widest needs
+     * (not the sidebar's width).  The interval shows its unit in the box
+     * ("2 s").
      */
-    gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Every"), 0, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), side_label("Interval"), 0, 0, 1, 1);
     spin = gtk_spin_button_new_with_range(1, 3600, 1);
+    gtk_spin_button_set_numeric(GTK_SPIN_BUTTON(spin), FALSE);  /* "2 s" */
+    g_signal_connect(spin, "input", G_CALLBACK(interval_input), NULL);
+    g_signal_connect(spin, "output", G_CALLBACK(interval_output), NULL);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), interval);
     g_signal_connect(spin, "value-changed", G_CALLBACK(interval_changed),
                      NULL);
-    gtk_widget_set_hexpand(spin, TRUE);
+    gtk_entry_set_width_chars(GTK_ENTRY(spin), 6);
     gtk_grid_attach(GTK_GRID(grid), spin, 1, 0, 1, 1);
-    gtk_grid_attach(GTK_GRID(grid), gtk_label_new("s"), 2, 0, 1, 1);
-    gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Show"), 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), side_label("Range"), 0, 1, 1, 1);
     combo = gtk_combo_box_text_new();
     /* The windows that fit in the history kept (-k) */
     for (nwin = 0; nwin < NWINDOWS && windows[nwin] <= keep * 24 * 60; nwin++) {
@@ -2484,17 +2552,15 @@ main(int argc, char *argv[])
     window = windows[w];
     gtk_combo_box_set_active(GTK_COMBO_BOX(combo), (gint)w);
     g_signal_connect(combo, "changed", G_CALLBACK(window_changed), NULL);
-    gtk_widget_set_hexpand(combo, TRUE);
     gtk_grid_attach(GTK_GRID(grid), combo, 1, 1, 1, 1);
 
-    gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Style"), 0, 2, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), side_label("Style"), 0, 2, 1, 1);
     combo = gtk_combo_box_text_new();
     for (i = 0; i < NSTYLES; i++)
         gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo),
                                        style_labels[i]);
     gtk_combo_box_set_active(GTK_COMBO_BOX(combo), style);
     g_signal_connect(combo, "changed", G_CALLBACK(style_changed), NULL);
-    gtk_widget_set_hexpand(combo, TRUE);
     gtk_grid_attach(GTK_GRID(grid), combo, 1, 2, 1, 1);
     gtk_box_pack_start(GTK_BOX(side), grid, FALSE, FALSE, 0);
 
