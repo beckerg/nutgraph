@@ -40,8 +40,10 @@ The Style choice in the sidebar draws the readings as lines from one to
 the next, with a dot on each once they are far enough apart to tell; as
 steps, each reading holding until the next; or as dots alone, nothing
 claimed between readings.
-Auto, the default, draws dots until two readings fall in the same pixel
-column, as in a long time window, and steps from there.
+Auto, the default, draws dots while the readings are a pixel or more apart
+on the average, and steps once they crowd closer, as in a long time window;
+near the switch a graph keeps what it has, so it doesn't flicker between
+the two.
 Where more readings fall in one pixel column than it can show, they make one
 stroke from the lowest to the highest in any style.
 .Pp
@@ -52,6 +54,25 @@ A UPS and its sections open and close with a click; tick a variable to graph
 it.
 Every reading fetches all of a UPS's numeric variables, so a variable ticked
 later shows its history from the start.
+With the interval at
+.Cm auto ,
+each UPS learns how often its values really change: it is read fast
+.Pq at its driver's pollinterval, 2 seconds for most
+for ten minutes, and from then on as often as its fastest variable changes
+(the gap that the shortest fifth of that variable's gaps between changes
+fall below, never its shortest, so an odd quick change doesn't count), no shorter than the
+pollinterval and no longer than the driver's pollfreq, by when every value
+is fresh.
+Most USB drivers refresh power and voltages only that often, every 12 or 30
+seconds, so this reads a UPS several times less often than every 2 seconds
+and misses nothing.
+If no variable has changed five times by then, the UPS goes on learning
+until one has.
+The sidebar shows each UPS's interval, or that it is learning and for how
+much longer.
+A new device under a UPS's name, or the interval set to
+.Cm auto
+again, starts the learning over.
 The readings are kept for a day, or as many days as
 .Fl k
 says, in memory and in a history file per UPS and day, which
@@ -62,8 +83,13 @@ gap for the time it was not running, and an outage keeps the time it began.
 A UPS that does not answer, because its host or
 .Xr upsd 8
 is down or its driver lost the UPS, turns red in the sidebar and over its
-graph, with the time it went down, and the date too from the next day on
+graph, with
+.Dq not answering since
+the time of its last good reading, and the date too from the next day on
 .Pq over the graph, centered and slowly blinking ;
+not
+.Dq down ,
+since the UPS itself may be fine;
 the error itself shows when the pointer rests on its name.
 Its lines break there and its legend shows a dash until it answers again;
 .Nm
@@ -92,14 +118,19 @@ The options are as follows:
 .It Fl h
 Print the usage and exit.
 .It Fl i Ar secs
-Seconds between readings, 1 to 3600
-.Pq default 10 .
+Seconds between readings, 1 to 3600, or
+.Cm auto
+.Pq the default ,
+where each UPS is read as often as its driver refreshes its values.
 It can also be changed in the window, under Interval, where a number typed
 in is seconds unless followed by
 .Li m
 or
 .Li h
-.Pq Li 90 , Li 2m , Li 1h .
+.Pq Li 90 , Li 2m , Li 1h ,
+and
+.Cm auto
+is one step below a second, or typed in.
 .It Fl k Ar days
 Days of history kept, 1 to 7
 .Pq default 1 .
@@ -113,7 +144,9 @@ ticked instead.
 .It Fl w Ar mins
 Minutes of history shown
 .Pq default 60 .
-The window offers 5 minutes up to the history kept.
+The window offers 5 minutes up to the history kept, under Range, and the
+mouse wheel over the graphs steps through them: up for a shorter range, down
+for a longer one.
 .El
 .Pp
 Each
@@ -138,7 +171,7 @@ on localhost knows.
 The UPSes, the variables ticked, the sections open, the interval, the
 history kept, the time window, the style, the window's size and position (the
 position only if it is still on a monitor), and the device each UPS was
-last seen to be.
+last seen to be and the interval it learned.
 One setting is only there:
 .Li bands ,
 how much of a graph's height its outage bands fill, centered, in percent

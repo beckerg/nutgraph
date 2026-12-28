@@ -94,6 +94,12 @@
 #define GRAPH_GAP       7               /* pixels between one UPS's graph and the next */
 #define HATCH           6               /* pixels between the lines of a hatched band */
 #define DOT_GAP         6               /* pixels between readings that get dots on lines */
+#define DOT_OUT         1.0             /* Auto: dots while readings are this far apart */
+#define DOT_IN          1.5             /* Auto: back to dots once they are this far */
+#define AUTO_FAST       2               /* auto: seconds between readings while learning */
+#define AUTO_DOWN       10              /* auto: the same for a UPS down, not learned yet */
+#define LEARN_SECS      600             /* auto: seconds of fast readings to learn from */
+#define LEARN_GAPS      5               /* auto: a variable's gaps to learn from, at least */
 
 enum group {
     G_POWER, G_PERCENT, G_VOLT, G_AMP, G_HZ, G_TEMP, G_TIME, G_OTHER, NGROUPS
@@ -120,6 +126,11 @@ struct ups {
     gboolean            fallback;   /* default ticks checked */
     char               *ident;      /* "mfr model / serial" of the device */
     GArray             *changes;    /* times the device changed (gint64) */
+    gint                ival;       /* auto: its own interval (s), atomic */
+    int                 learned;    /* auto: the interval learned, 0 if none */
+    gint64              learn_end;  /* auto: learning until then, 0 if not */
+    int                 pollint;    /* its driver.parameter.pollinterval, or 0 */
+    int                 pollfreq;   /* its driver.parameter.pollfreq, or 0 */
     GArray             *spans;      /* outages, newest last (struct span) */
     gint64              started;    /* when nutgraph started reading it */
     FILE               *log;        /* today's history file, or NULL */
@@ -137,6 +148,9 @@ struct series {
     GArray     *v;      /* double */
     GtkWidget  *check;
     int         color;
+    gint64      lastchange; /* auto: when it last changed, learning */
+    GArray     *gaps;   /* auto: seconds between its changes (gint64) */
+    gboolean    dotted; /* Auto drew it as dots last time */
 };
 
 /* A stretch without readings: the UPS didn't answer (SPAN_DOWN), or nutgraph
@@ -170,13 +184,13 @@ static int          nups;
 static GPtrArray   *series;                 /* struct series, main thread */
 static const char  *progname;
 static char       **preset;                 /* -v */
-static gint         interval = 10;          /* seconds, atomic */
+static gint         interval;               /* seconds, 0 for auto, atomic */
 static int          window = 60;            /* minutes */
 static GHashTable  *colors;                 /* variable -> color + 1 */
 static double       hover_x = -1;
 static int          bandpct = 85;      /* outage bands: % of a panel's height */
 static GtkWidget   *area;
-static GtkWidget   *mainwin, *mainpaned;
+static GtkWidget   *mainwin, *mainpaned, *rangebox;
 static gboolean     vflag;                  /* -v given: it beats saved ticks */
 static char        *conf_path;
 static int          keep = 1;               /* -k: days of history kept */
@@ -192,7 +206,7 @@ static const double palette[][3] = {
 #define NCOLORS (sizeof(palette) / sizeof(palette[0]))
 
 /* How a series is drawn, by its name in the config and its label */
-#define STYLE_AUTO      0               /* dots until two share a column, then steps */
+#define STYLE_AUTO      0               /* dots while readings are apart, then steps */
 #define STYLE_LINES     1
 #define STYLE_STEPS     2
 #define STYLE_DOTS      3
@@ -213,7 +227,7 @@ usage(void)
     printf("usage: %s [options] [ups[@host[:port]] ...]\n", progname);
     printf("usage: %s -h\n", progname);
     printf("-h          print this help list\n");
-    printf("-i secs     seconds between readings (default: %d)\n", interval);
+    printf("-i secs     seconds between readings, or auto (default: auto)\n");
     printf("-k days     days of history kept, 1 to %d (default: %d)\n", KEEPMAX, keep);
     printf("-v vars     variables ticked at start (default: ups.realpower,ups.power)\n");
     printf("-w mins     minutes of history shown (default: %d)\n", window);
@@ -532,6 +546,8 @@ save_conf(void)
                                gtk_expander_get_expanded(GTK_EXPANDER(upss[u].exp)));
         if (upss[u].ident != NULL)
             g_key_file_set_string(kf, group, "device", upss[u].ident);
+        if (upss[u].learned > 0)
+            g_key_file_set_integer(kf, group, "interval", upss[u].learned);
         if (upss[u].sections == NULL) {
             /* No reading yet: keep what was saved
              */
@@ -680,8 +696,8 @@ load_conf(gboolean iflag, gboolean kflag, gboolean wflag)
         return NULL;
     }
     if (!iflag && (v = g_key_file_get_integer(kf, "nutgraph", "interval",
-        NULL)) >= 1 && v <= 3600)
-        interval = v;
+        NULL)) >= 0 && v <= 3600)
+        interval = v;               /* 0 (or none saved): auto */
     if (!kflag && (v = g_key_file_get_integer(kf, "nutgraph", "keep",
         NULL)) >= 1 && v <= KEEPMAX)
         keep = v;
@@ -704,6 +720,7 @@ static void
 load_ups_conf(GKeyFile *kf, int u)
 {
     char *group;
+    int v;
 
     if (kf == NULL)
         return;
@@ -714,6 +731,9 @@ load_ups_conf(GKeyFile *kf, int u)
                                                 NULL);
     upss[u].open = g_key_file_get_boolean(kf, group, "open", NULL);
     upss[u].ident = g_key_file_get_string(kf, group, "device", NULL);
+    v = g_key_file_get_integer(kf, group, "interval", NULL);
+    if (v >= 1 && v <= 3600)
+        upss[u].learned = v;        /* learned in auto */
     g_free(group);
 }
 
@@ -823,8 +843,8 @@ find_series(int ups, const char *var)
     return s;
 }
 
-/* When a UPS went down, for "down since ...": the time, and the date too
- * once it is no longer today.
+/* When a UPS stopped answering, for "not answering since ...": the time, and
+ * the date too once it is no longer today.
  */
 static void
 fmt_since(char *buf, size_t len, gint64 since)
@@ -1149,6 +1169,8 @@ device(int ups, gint64 t, const char *mfr, const char *model,
         if (u->changes == NULL)
             u->changes = g_array_new(FALSE, FALSE, sizeof(gint64));
         g_array_append_val(u->changes, t);
+        u->learned = 0;             /* another device: learn its interval */
+        u->learn_end = 0;
     }
     if (live)
         log_mark(u, t, "DEVICE", id);
@@ -1310,12 +1332,100 @@ load_history(int ups)
     log_mark(u, now, "START", NULL);
 }
 
+static gint
+cmp_gint64(gconstpointer a, gconstpointer b)
+{
+    gint64 x = *(const gint64 *)a, y = *(const gint64 *)b;
+
+    return x < y ? -1 : x > y;
+}
+
+/* The auto interval (Interval at "auto"): each UPS learns its own.  It is
+ * read fast (at its driver's pollinterval, or every AUTO_FAST seconds) for
+ * LEARN_SECS, noting for each variable the seconds between its changes.
+ * Each variable with LEARN_GAPS changes or more gives the gap that the
+ * shortest fifth of its gaps fall below (never its shortest one), so the odd
+ * event a USB driver reports between its full refreshes doesn't count; the
+ * UPS's interval is the shortest of those, no shorter than the driver's
+ * pollinterval and no longer than its pollfreq, by when every value is
+ * fresh.  Variables are taken one by one because they change in turn: the
+ * power at a refresh, the load one reading later, which across variables
+ * would look like a change every reading.  With no variable changing often
+ * enough, it learns on until one has.  The interval learned is kept in the
+ * config; a new device under the UPS's name, or Interval set to auto again,
+ * starts over.
+ */
+static void
+pace(int ups, gint64 t, gboolean ok)
+{
+    struct ups *u = &upss[ups];
+    struct series *s;
+    guint i, k;
+    int v, best = 0;
+
+    if (g_atomic_int_get(&interval) != 0)
+        return;
+    if (!ok) {
+        for (i = 0; i < series->len; i++) {
+            s = g_ptr_array_index(series, i);
+            if (s->ups == ups)
+                s->lastchange = 0;  /* no gap across an outage */
+        }
+        if (u->learned == 0)
+            g_atomic_int_set(&u->ival, AUTO_DOWN);
+        return;
+    }
+    if (u->learned > 0 && u->learn_end == 0) {
+        g_atomic_int_set(&u->ival, u->learned);
+        return;
+    }
+
+    if (u->learn_end == 0) {
+        u->learn_end = t + LEARN_SECS;
+        for (i = 0; i < series->len; i++) {
+            s = g_ptr_array_index(series, i);
+            if (s->ups != ups)
+                continue;
+            s->lastchange = 0;
+            if (s->gaps != NULL)
+                g_array_set_size(s->gaps, 0);
+        }
+    }
+    g_atomic_int_set(&u->ival, u->pollint > 0 ? u->pollint : AUTO_FAST);
+    if (t < u->learn_end)
+        return;
+
+    for (i = 0; i < series->len; i++) {
+        s = g_ptr_array_index(series, i);
+        if (s->ups != ups || s->gaps == NULL || s->gaps->len < LEARN_GAPS)
+            continue;
+        g_array_sort(s->gaps, cmp_gint64);
+        k = s->gaps->len / 5;       /* at least the second shortest */
+        v = (int)g_array_index(s->gaps, gint64, k);
+        if (best == 0 || v < best)
+            best = v;
+    }
+    if (best == 0)
+        return;                     /* too few changes yet: learn on */
+    if (u->pollint > 0 && best < u->pollint)
+        best = u->pollint;
+    if (u->pollfreq > 0 && best > u->pollfreq)
+        best = u->pollfreq;
+    u->learned = CLAMP(best, 1, 3600);
+    u->learn_end = 0;
+    g_atomic_int_set(&u->ival, u->learned);
+    save_soon();
+}
+
 static gboolean
 store(gpointer data)
 {
     struct reading *r = data;
     struct ups *u = &upss[r->ups];
     struct pair *p;
+    struct series *s;
+    gint64 gap;
+    double last;
     char when[16], since[32], *text;
     guint i;
     struct tm tm;
@@ -1325,9 +1435,29 @@ store(gpointer data)
         device(r->ups, r->t, r->mfr, r->model, r->serial, TRUE);
         log_reading(u, r);
     }
+    /* Each value; while the UPS learns its auto interval, the gap since the
+     * variable last changed, if it did.  And the driver's polling.
+     */
     for (i = 0; i < r->pairs->len; i++) {
         p = g_ptr_array_index(r->pairs, i);
-        append(find_series(r->ups, p->var), r->t, p->val);
+        s = find_series(r->ups, p->var);
+        if (s->v->len > 0) {
+            last = g_array_index(s->v, double, s->v->len - 1);
+            if (!isnan(last) && last != p->val && u->learn_end != 0) {
+                if (s->lastchange != 0) {
+                    gap = r->t - s->lastchange;
+                    if (s->gaps == NULL)
+                        s->gaps = g_array_new(FALSE, FALSE, sizeof(gint64));
+                    g_array_append_val(s->gaps, gap);
+                }
+                s->lastchange = r->t;
+            }
+        }
+        append(s, r->t, p->val);
+        if (strcmp(p->var, "driver.parameter.pollinterval") == 0)
+            u->pollint = (int)p->val;
+        else if (strcmp(p->var, "driver.parameter.pollfreq") == 0)
+            u->pollfreq = (int)p->val;
         g_free(p->var);
         g_free(p);
     }
@@ -1358,18 +1488,30 @@ store(gpointer data)
         u->last_ok = r->t;
     }
     default_ticks(r->ups);
+    pace(r->ups, r->t, r->err == NULL);
 
     t = (time_t)r->t;
     localtime_r(&t, &tm);
     strftime(when, sizeof(when), "%T", &tm);
     if (r->err != NULL) {
         fmt_since(since, sizeof(since), u->down);
-        text = g_markup_printf_escaped("<span foreground=\"#cc0000\"><b>%s</b>\n"
-                                       "<small>down since %s</small></span>",
+        text = g_markup_printf_escaped("<span foreground=\"#cc0000\">"
+                                       "<b>%s</b>\n<small>not answering "
+                                       "since %s</small></span>",
                                        u->label, since);
     } else {
-        text = g_markup_printf_escaped("<b>%s</b>\n<small>read %s</small>",
-                                       u->label, when);
+        char rate[32] = "";
+
+        /* In auto, how often this UPS is read, or that it is learning */
+        if (g_atomic_int_get(&interval) == 0 && u->learn_end > r->t)
+            snprintf(rate, sizeof(rate), ", learning (%d s)",
+                     (int)(u->learn_end - r->t));
+        else if (g_atomic_int_get(&interval) == 0 && u->learn_end != 0)
+            snprintf(rate, sizeof(rate), ", learning...");
+        else if (g_atomic_int_get(&interval) == 0)
+            snprintf(rate, sizeof(rate), ", every %d s", u->learned);
+        text = g_markup_printf_escaped("<b>%s</b>\n<small>read %s%s</small>",
+                                       u->label, when, rate);
     }
     gtk_label_set_markup(GTK_LABEL(u->status), text);
 
@@ -1388,6 +1530,21 @@ store(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+/* The microseconds between readings of a UPS: the interval, or in auto its
+ * own.
+ */
+static gint64
+period(int i)
+{
+    gint secs = g_atomic_int_get(&interval);
+
+    if (secs == 0)
+        secs = g_atomic_int_get(&upss[i].ival);
+    if (secs < 1)
+        secs = AUTO_FAST;
+    return (gint64)secs * G_USEC_PER_SEC;
+}
+
 static gpointer
 worker(gpointer data)
 {
@@ -1397,18 +1554,15 @@ worker(gpointer data)
     next = g_get_monotonic_time();
     for (;;) {
         g_idle_add(store, nut_read(i));
-        next += (gint64)g_atomic_int_get(&interval) * G_USEC_PER_SEC;
+        next += period(i);
         /* Sleep in steps, so a shorter interval takes effect soon
          */
         while (g_get_monotonic_time() < next) {
             gint64 left = next - g_get_monotonic_time();
 
             g_usleep(MIN(left, 200000));
-            if (next - g_get_monotonic_time() >
-                (gint64)g_atomic_int_get(&interval) * G_USEC_PER_SEC)
-                next = g_get_monotonic_time() +
-                    (gint64)g_atomic_int_get(&interval) *
-                    G_USEC_PER_SEC;
+            if (next - g_get_monotonic_time() > period(i))
+                next = g_get_monotonic_time() + period(i);
         }
         if (next < g_get_monotonic_time())
             next = g_get_monotonic_time();
@@ -1628,12 +1782,11 @@ draw_span_info(cairo_t *cr, const struct frame *f, int ups, double top,
     fmt_since(from, sizeof(from), sp->from);
     fmt_length(length, sizeof(length), end - sp->from);
     if (sp->to == 0) {
-        snprintf(msg, sizeof(msg), "down since %s, %s", from, length);
+        snprintf(msg, sizeof(msg), "not answering since %s, %s", from, length);
     } else {
         fmt_since(to, sizeof(to), sp->to);
-        snprintf(msg, sizeof(msg), "%s %s to %s, %s",
-                 sp->kind == SPAN_DOWN ? "down" : "nutgraph not running",
-                 from, to, length);
+        snprintf(msg, sizeof(msg), "%s %s to %s, %s", sp->kind == SPAN_DOWN ?
+                 "not answering" : "nutgraph not running", from, to, length);
     }
 
     cairo_text_extents(cr, msg, &te);
@@ -1690,32 +1843,56 @@ lone(const GArray *cols, guint k)
         (k + 1 == cols->len || (c + 1)->cnt == 0);
 }
 
-/* Whether a series' readings can all show as dots: never two in one pixel
- * column, where they would fall on each other.
+/* Whether a series' readings show as dots, for Auto: while they are DOT_OUT
+ * pixels apart or more on the average, and from steps back to dots only once
+ * they are DOT_IN apart.  The average moves smoothly as the window or the
+ * time axis moves; the two thresholds keep a graph near the line from
+ * flipping between the two every second.
  */
 static gboolean
-sparse(const GArray *cols)
+sparse(const GArray *cols, gboolean dotted)
 {
+    const struct column *c, *first = NULL, *last = NULL;
+    double span = 0;
     guint j;
+    int pairs = 0, n = 0;
 
-    for (j = 0; j < cols->len; j++)
-        if (g_array_index(cols, struct column, j).cnt > 1)
-            return FALSE;
-    return TRUE;
+    /* The pixels from the first reading to the last of each run between
+     * gaps, and the gaps between readings in them
+     */
+    for (j = 0; j <= cols->len; j++) {
+        c = j < cols->len ? &g_array_index(cols, struct column, j) : NULL;
+        if (c != NULL && c->cnt > 0) {
+            if (first == NULL)
+                first = c;
+            last = c;
+            n += c->cnt;
+            continue;
+        }
+        if (n > 1) {
+            span += last->x - first->x;
+            pairs += n - 1;
+        }
+        first = NULL;
+        n = 0;
+    }
+    if (pairs == 0)
+        return TRUE;
+    return span / pairs >= (dotted ? DOT_OUT : DOT_IN);
 }
 
 /* One series in a panel, in the style chosen: lines from reading to
  * reading (with a dot on each reading that is DOT_GAP pixels or more from
  * the next), steps that hold each reading until the next (a dot on one alone
  * between gaps), or dots alone.
- * Auto picks dots until two readings share a pixel column, then steps.
+ * Auto picks dots while the readings are a pixel or more apart, then steps.
  * More readings than pixels (a long window): the readings that fall in the
  * same pixel column become one vertical stroke from their lowest to their
  * highest, so the path stays as long as the plot is wide and the spikes
  * still show.
  */
 static void
-plot(cairo_t *cr, const struct frame *f, const struct series *s, double py,
+plot(cairo_t *cr, const struct frame *f, struct series *s, double py,
      double ph, double lo, double hi)
 {
     struct column *c, *prev = NULL, nc;
@@ -1760,10 +1937,10 @@ plot(cairo_t *cr, const struct frame *f, const struct series *s, double py,
         g_array_append_val(cols, nc);
     }
 
-    /* Auto: dots until two readings share a column, then steps */
+    /* Auto: dots while the readings show apart, then steps */
     st = style;
     if (st == STYLE_AUTO)
-        st = sparse(cols) ? STYLE_DOTS : STYLE_STEPS;
+        st = (s->dotted = sparse(cols, s->dotted)) ? STYLE_DOTS : STYLE_STEPS;
 
     /* Dots: a dot per reading, a stroke per column of several, as wide as
      * the lines of the other styles (a round end shows one of no length)
@@ -2110,10 +2287,10 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             g_free(model);
         }
 
-        /* A UPS that doesn't answer: "down since ..." centered over its graph,
-         * or after the model if that leaves no room, fading in and out every
-         * second.  The window is redrawn every second anyway (the time axis
-         * moves), so the blink costs nothing extra.
+        /* A UPS that doesn't answer: "not answering since ..." centered over
+         * its graph, or after the model if that leaves no room, fading in and
+         * out every second.  The window is redrawn every second anyway (the
+         * time axis moves), so the blink costs nothing extra.
          */
         if (upss[u].down != 0) {
             char since[32], msg[64];
@@ -2121,7 +2298,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
 
             cairo_get_current_point(cr, &endx, &mx);
             fmt_since(since, sizeof(since), upss[u].down);
-            snprintf(msg, sizeof(msg), "down since %s", since);
+            snprintf(msg, sizeof(msg), "not answering since %s", since);
             cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
                                    CAIRO_FONT_WEIGHT_BOLD);
             cairo_set_font_size(cr, 12.5);
@@ -2216,6 +2393,40 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
     return FALSE;
 }
 
+/* The mouse wheel over the graphs steps through the ranges: up for a shorter
+ * one, down for a longer one, as the Range box would (which follows).  A
+ * touchpad scrolls in small steps: a whole one moves a range.
+ */
+static gboolean
+wheel(GtkWidget *w, GdkEventScroll *ev, gpointer data)
+{
+    static double sum;
+    int step = 0, i, n;
+
+    (void)w;
+    (void)data;
+    if (ev->direction == GDK_SCROLL_UP)
+        step = -1;
+    else if (ev->direction == GDK_SCROLL_DOWN)
+        step = 1;
+    else if (ev->direction == GDK_SCROLL_SMOOTH) {
+        sum += ev->delta_y;
+        if (sum <= -1 || sum >= 1) {
+            step = sum < 0 ? -1 : 1;
+            sum = 0;
+        }
+    }
+    if (step == 0)
+        return TRUE;
+
+    i = gtk_combo_box_get_active(GTK_COMBO_BOX(rangebox)) + step;
+    n = gtk_tree_model_iter_n_children(
+        gtk_combo_box_get_model(GTK_COMBO_BOX(rangebox)), NULL);
+    if (i >= 0 && i < n)
+        gtk_combo_box_set_active(GTK_COMBO_BOX(rangebox), i);
+    return TRUE;
+}
+
 static gboolean
 motion(GtkWidget *w, GdkEventMotion *ev, gpointer data)
 {
@@ -2243,7 +2454,8 @@ tick(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
-/* The interval as text in its box: the seconds and their unit, "2 s".
+/* The interval as text in its box: the seconds and their unit, "2 s", or
+ * "auto".
  */
 static gboolean
 interval_output(GtkSpinButton *b, gpointer data)
@@ -2251,13 +2463,16 @@ interval_output(GtkSpinButton *b, gpointer data)
     char buf[16];
 
     (void)data;
-    snprintf(buf, sizeof(buf), "%d s", gtk_spin_button_get_value_as_int(b));
+    if (gtk_spin_button_get_value_as_int(b) == 0)
+        snprintf(buf, sizeof(buf), "auto");
+    else
+        snprintf(buf, sizeof(buf), "%d s", gtk_spin_button_get_value_as_int(b));
     gtk_entry_set_text(GTK_ENTRY(b), buf);
     return TRUE;
 }
 
-/* The interval typed in: a number, seconds unless followed by m or h (for
- * minutes or hours; "s", "sec", "min" and the like work too).
+/* The interval typed in: "auto", or a number, seconds unless followed by m
+ * or h (for minutes or hours; "s", "sec", "min" and the like work too).
  */
 static gint
 interval_input(GtkSpinButton *b, gdouble *value, gpointer data)
@@ -2267,6 +2482,12 @@ interval_input(GtkSpinButton *b, gdouble *value, gpointer data)
     double v;
 
     (void)data;
+    while (isspace((unsigned char)*text))
+        text++;
+    if (g_ascii_tolower(*text) == 'a') {
+        *value = 0;                 /* auto */
+        return TRUE;
+    }
     v = g_ascii_strtod(text, &end);
     if (end == text)
         return GTK_INPUT_ERROR;
@@ -2310,8 +2531,17 @@ side_label(const char *text)
 static void
 interval_changed(GtkSpinButton *b, gpointer data)
 {
+    int v = gtk_spin_button_get_value_as_int(b), u;
+
     (void)data;
-    g_atomic_int_set(&interval, gtk_spin_button_get_value_as_int(b));
+
+    /* Set to auto: each UPS learns its interval afresh */
+    if (v == 0 && g_atomic_int_get(&interval) != 0)
+        for (u = 0; u < nups; u++) {
+            upss[u].learned = 0;
+            upss[u].learn_end = 0;
+        }
+    g_atomic_int_set(&interval, v);
     save_soon();
 }
 
@@ -2416,9 +2646,11 @@ main(int argc, char *argv[])
             exit(0);
 
         case 'i':
-            interval = atoi(optarg);
-            if (interval < 1 || interval > 3600)
-                errx(EX_USAGE, "invalid interval -i %s (1 to 3600 seconds)", optarg);
+            if (strcmp(optarg, "auto") == 0)
+                interval = 0;
+            else if ((interval = atoi(optarg)) < 1 || interval > 3600)
+                errx(EX_USAGE, "invalid interval -i %s (auto, or 1 to 3600 "
+                     "seconds)", optarg);
             iflag = TRUE;
             break;
 
@@ -2525,7 +2757,7 @@ main(int argc, char *argv[])
      * ("2 s").
      */
     gtk_grid_attach(GTK_GRID(grid), side_label("Interval"), 0, 0, 1, 1);
-    spin = gtk_spin_button_new_with_range(1, 3600, 1);
+    spin = gtk_spin_button_new_with_range(0, 3600, 1);  /* 0: auto */
     gtk_spin_button_set_numeric(GTK_SPIN_BUTTON(spin), FALSE);  /* "2 s" */
     g_signal_connect(spin, "input", G_CALLBACK(interval_input), NULL);
     g_signal_connect(spin, "output", G_CALLBACK(interval_output), NULL);
@@ -2552,6 +2784,7 @@ main(int argc, char *argv[])
     window = windows[w];
     gtk_combo_box_set_active(GTK_COMBO_BOX(combo), (gint)w);
     g_signal_connect(combo, "changed", G_CALLBACK(window_changed), NULL);
+    rangebox = combo;
     gtk_grid_attach(GTK_GRID(grid), combo, 1, 1, 1, 1);
 
     gtk_grid_attach(GTK_GRID(grid), side_label("Style"), 0, 2, 1, 1);
@@ -2594,10 +2827,12 @@ main(int argc, char *argv[])
 
     area = gtk_drawing_area_new();
     gtk_widget_add_events(area, GDK_POINTER_MOTION_MASK |
-                          GDK_LEAVE_NOTIFY_MASK);
+                          GDK_LEAVE_NOTIFY_MASK | GDK_SCROLL_MASK |
+                          GDK_SMOOTH_SCROLL_MASK);
     g_signal_connect(area, "draw", G_CALLBACK(draw), NULL);
     g_signal_connect(area, "motion-notify-event", G_CALLBACK(motion), NULL);
     g_signal_connect(area, "leave-notify-event", G_CALLBACK(leave), NULL);
+    g_signal_connect(area, "scroll-event", G_CALLBACK(wheel), NULL);
     gtk_paned_pack2(GTK_PANED(paned), area, TRUE, FALSE);
 
     if (sidebar > 0)
@@ -2614,8 +2849,10 @@ main(int argc, char *argv[])
     /* One reader thread per UPS, so a host that doesn't answer doesn't
      * hold up the readings of the others.
      */
-    for (i = 0; i < nups; i++)
+    for (i = 0; i < nups; i++) {
+        upss[i].ival = upss[i].learned > 0 ? upss[i].learned : AUTO_FAST;
         g_thread_unref(g_thread_new(upss[i].label, worker, GINT_TO_POINTER(i)));
+    }
 
     gtk_main();
     return 0;

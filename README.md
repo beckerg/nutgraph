@@ -2,20 +2,20 @@
 
 nutgraph graphs the readings of one or more UPSes live, in a window: watts, volt-amperes, load, voltages, battery charge, runtime, temperatures, anything numeric the UPS reports. It reads them from [Network UPS Tools](https://networkupstools.org/) (NUT), so it works with every UPS that NUT supports, from any vendor, on the local machine or on other hosts, side by side.
 
-![nutgraph with four UPSes over three hours: one down, with a red band, and grey stripes where nutgraph was restarted](screenshot.png)
+![nutgraph with four UPSes over an hour, each read at its own learned interval: two had outages, shown as red bands, and one is not answering](screenshot.png)
 
 ## Features
 
 - Several UPSes at once, each with a graph of its own, and one panel per unit inside it (W and VA together, then %, V, A, Hz, temperature in °F, times in minutes).
 - The same color for the same variable in every UPS's graph.
-- Readings every 1 to 3600 seconds, shown over 5 minutes up to the history kept (a day, or up to a week with `-k`); both can be changed in the window.
+- Each UPS read as often as its driver refreshes its values, learned in its first ten minutes (12 or 30 seconds for most USB drivers), or every 1 to 3600 seconds for all; shown over 5 minutes up to the history kept (a day, or up to a week with `-k`); both can be changed in the window, the range also with the mouse wheel over the graphs.
 - A history file per UPS and day (CSV, in `~/.local/share/nutgraph/`), read back in at start: the graphs go on across restarts, and an outage keeps the time it began. The files also open in a spreadsheet or gnuplot.
 - A sidebar with each UPS and its variables in sections by category (battery, input, output, ups...), each opened with a click; tick a variable to graph it. Every reading fetches all of a UPS's numeric variables, so a variable ticked later shows its history from the start.
 - The legend shows the latest values, or the values under the pointer.
-- Styles: lines from reading to reading (with a dot on each reading once they are far enough apart), steps that hold each reading until the next, or dots alone, nothing claimed between readings; Auto, the default, shows dots until two readings fall in the same pixel column, and steps from there.
+- Styles: lines from reading to reading (with a dot on each reading once they are far enough apart), steps that hold each reading until the next, or dots alone, nothing claimed between readings; Auto, the default, shows dots while the readings are a pixel or more apart and steps once they crowd closer.
 - The UPSes, the variables ticked, the open sections, the interval, the history kept, the time window, the style and the window's size and position are saved in `~/.config/nutgraph/nutgraph.conf` and come back at the next start.
 - It talks NUT's network protocol to `upsd` directly, with a reader thread per UPS: no `upsc` processes.
-- A UPS that stops answering turns red with the time it went down, its lines break at the gap and its legend shows "-"; it is asked again every interval and picks up by itself when it's back.
+- A UPS that stops answering turns red, "not answering since" its last good reading (not "down": the UPS itself may be fine), its lines break at the gap and its legend shows "-"; it is asked again every interval and picks up by itself when it's back.
 - Outages show as bands behind the lines: light red where a UPS didn't answer, hatched grey where nutgraph wasn't running. Hovering over one tells which it was, from when to when and how long.
 - The graph's title shows each UPS's maker and model. If another device starts answering under a UPS's name (cables switched, a UPS replaced), the lines break and a dashed line marks the change.
 
