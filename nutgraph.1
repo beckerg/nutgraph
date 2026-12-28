@@ -65,6 +65,13 @@ not hold up the others.
 A UPS that has not answered yet gets a placeholder graph, its name over an
 empty panel, so the layout does not jump when it does.
 .Pp
+Outages show as bands behind the lines: light red where a UPS did not
+answer, hatched grey where
+.Nm
+was not running.
+With the pointer over one, a box says which it was, from when to when and
+how long.
+.Pp
 The graph's title gives the UPS's maker and model after its name, and its
 tooltip in the sidebar the serial number.
 If another device starts answering under a UPS's name, because cables were
@@ -137,10 +144,14 @@ then each reading is a line of the time
 .Pq seconds since the epoch
 and the values.
 .Li DOWN
-marks the start of an outage, with the error,
+is a reading that failed, with the error,
+.Li STOP
+the end of
+.Nm
+.Pq its window closed, or a signal
+and
 .Li START
-a start of
-.Nm ,
+a start,
 and
 .Li DEVICE
 the device answering under the UPS's name

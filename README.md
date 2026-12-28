@@ -13,6 +13,7 @@ nutgraph graphs the readings of one or more UPSes live, in a window: watts, volt
 - The UPSes, the variables ticked, the open sections, the interval, the history kept, the time window and the window's size and position are saved in `~/.config/nutgraph/nutgraph.conf` and come back at the next start.
 - It talks NUT's network protocol to `upsd` directly, with a reader thread per UPS: no `upsc` processes.
 - A UPS that stops answering turns red with the time it went down, its lines break at the gap and its legend shows "-"; it is asked again every interval and picks up by itself when it's back.
+- Outages show as bands behind the lines: light red where a UPS didn't answer, hatched grey where nutgraph wasn't running. Hovering over one tells which it was, from when to when and how long.
 - The graph's title shows each UPS's maker and model. If another device starts answering under a UPS's name (cables switched, a UPS replaced), the lines break and a dashed line marks the change.
 
 ## Requirements

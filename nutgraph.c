@@ -51,6 +51,11 @@
  * doesn't answer doesn't hold up the others.  A UPS not read yet gets a
  * placeholder: its name over an empty panel.
  *
+ * Outages show as bands behind the lines: light red where the UPS didn't
+ * answer, hatched grey where nutgraph wasn't running (nobody was looking).
+ * With the pointer over one, a box says which it was, from when to when and
+ * how long.
+ *
  * The graph's title gives the UPS's maker and model, and its sidebar
  * tooltip the serial number.  If another device starts answering under a
  * UPS's name (cables switched, the UPS replaced), its lines break and a
@@ -70,6 +75,7 @@
 #include <ctype.h>
 #include <err.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,6 +83,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <glib-unix.h>
 #include <gtk/gtk.h>
 
 #define NUT_PORT        3493
@@ -85,6 +92,7 @@
 #define GRID_PX         30              /* least pixels between grid lines */
 #define GRID_MIN        4               /* least grid lines in a panel */
 #define GRAPH_GAP       7               /* pixels between one UPS's graph and the next */
+#define HATCH           6               /* pixels between the lines of a hatched band */
 
 enum group {
     G_POWER, G_PERCENT, G_VOLT, G_AMP, G_HZ, G_TEMP, G_TIME, G_OTHER, NGROUPS
@@ -111,6 +119,8 @@ struct ups {
     gboolean            fallback;   /* default ticks checked */
     char               *ident;      /* "mfr model / serial" of the device */
     GArray             *changes;    /* times the device changed (gint64) */
+    GArray             *spans;      /* outages, newest last (struct span) */
+    gint64              started;    /* when nutgraph started reading it */
     FILE               *log;        /* today's history file, or NULL */
     char                logday[16]; /* its date, YYYY-MM-DD */
     GPtrArray          *loghdr;     /* the variables in its last header */
@@ -127,6 +137,17 @@ struct series {
     GtkWidget  *check;
     int         color;
 };
+
+/* A stretch without readings: the UPS didn't answer (SPAN_DOWN), or nutgraph
+ * wasn't running (SPAN_OFF).  to is 0 while it lasts.
+ */
+struct span {
+    gint64  from, to;
+    int     kind;
+};
+
+#define SPAN_DOWN   0
+#define SPAN_OFF    1
 
 struct pair {
     char   *var;
@@ -171,6 +192,8 @@ static const double palette[][3] = {
 static const int    windows[] = { 5, 10, 30, 60, 180, 360, 720, 1440, 2880, 4320,
                               10080 };
 #define NWINDOWS        (sizeof(windows) / sizeof(windows[0]))
+
+static void log_mark(struct ups *u, gint64 t, const char *what, const char *err);
 
 static void
 usage(void)
@@ -573,6 +596,9 @@ expanded(GObject *o, GParamSpec *ps, gpointer data)
 static gboolean
 closing(GtkWidget *w, GdkEvent *ev, gpointer data)
 {
+    gint64 now;
+    int u;
+
     (void)w;
     (void)ev;
     (void)data;
@@ -581,7 +607,23 @@ closing(GtkWidget *w, GdkEvent *ev, gpointer data)
         save_pending = 0;
     }
     save_conf();                        /* the window's final size too */
+
+    /* The end of the readings, so the history knows where nutgraph stopped */
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    for (u = 0; u < nups; u++)
+        log_mark(&upss[u], now, "STOP", NULL);
     return FALSE;
+}
+
+/* Interrupted (^C in its terminal), hung up or told to quit: save and write
+ * the STOP lines as when its window closes, then quit.
+ */
+static gboolean
+killed(gpointer data)
+{
+    closing(NULL, NULL, data);
+    gtk_main_quit();
+    return G_SOURCE_REMOVE;
 }
 
 /* Whether a saved window position is still on one of the monitors, with room
@@ -833,8 +875,10 @@ append(struct series *s, gint64 t, double v)
  * variables ("time,battery.charge,..."), and each reading is a line of the
  * time and their values (empty when a reading lacks one).  A new header
  * line comes whenever a UPS's set of variables changes.  "time,DOWN,error"
- * marks the start of an outage and "time,START" a start of nutgraph, which
- * is a gap too: nobody read the UPS while nutgraph wasn't running.
+ * is a reading that failed, "time,STOP" the end of nutgraph (its window
+ * closed, or a signal) and "time,START" a start, which is a gap too: nobody
+ * read the UPS while nutgraph wasn't running, from its STOP line, or if it
+ * was killed from its last line.
  */
 static char *
 log_dir(const struct ups *u)
@@ -871,11 +915,14 @@ log_file(struct ups *u, gint64 now)
     u->log = fopen(path, "a");
     if (u->log == NULL)
         warn("%s", path);
+    else
+        fseeko(u->log, 0, SEEK_END);
 
     /* Each day's file starts with which device it is, so a file stands on
-     * its own once the earlier ones are gone.
+     * its own once the earlier ones are gone: when it is new, not at every
+     * start (a DEVICE line would look like nutgraph was running then).
      */
-    if (u->log != NULL && u->ident != NULL) {
+    if (u->log != NULL && u->ident != NULL && ftello(u->log) == 0) {
         char *id = g_strdelimit(g_strdup(u->ident), ",\n", ';');
 
         fprintf(u->log, "%jd,DEVICE,%s\n", (intmax_t)now, id);
@@ -983,6 +1030,52 @@ gap_all(int ups, gint64 t)
     }
 }
 
+/* Whether a UPS has an outage still going on.
+ */
+static gboolean
+span_open(const struct ups *u)
+{
+    return u->spans != NULL && u->spans->len > 0 &&
+        g_array_index(u->spans, struct span, u->spans->len - 1).to == 0;
+}
+
+/* Add an outage from a time, until to (0: still going on), and drop those
+ * that ended before the history.
+ */
+static void
+span_add(struct ups *u, int kind, gint64 from, gint64 to)
+{
+    struct span sp = { from, to, kind };
+
+    if (u->spans == NULL)
+        u->spans = g_array_new(FALSE, FALSE, sizeof(struct span));
+    while (u->spans->len > 0 &&
+           g_array_index(u->spans, struct span, 0).to != 0 &&
+           g_array_index(u->spans, struct span, 0).to < from - history)
+        g_array_remove_index(u->spans, 0);
+    g_array_append_val(u->spans, sp);
+}
+
+/* End the outage going on, if any, at a time.
+ */
+static void
+span_end(struct ups *u, gint64 to)
+{
+    if (span_open(u))
+        g_array_index(u->spans, struct span, u->spans->len - 1).to = to;
+}
+
+/* A UPS stopped answering: it has been down since its last good reading, or
+ * since nutgraph started if that is later (before, nobody was looking).
+ */
+static void
+span_down(struct ups *u, gint64 t)
+{
+    gint64 from = MAX(u->last_ok, u->started);
+
+    span_add(u, SPAN_DOWN, from != 0 ? from : t, 0);
+}
+
 /* A gap in each variable a good reading didn't report, once: it stopped
  * reporting it (another device on the cable, or a driver change).
  */
@@ -1039,6 +1132,23 @@ device(int ups, gint64 t, const char *mfr, const char *model,
     u->ident = id;
 }
 
+/* nutgraph started at t: a gap.  Every reading writes a line, good or DOWN,
+ * so nutgraph wasn't running from the last line (its STOP line, or the last
+ * reading if it was killed): a grey band from there, and an outage of the
+ * UPS going on ends there, since nobody knows what it did meanwhile.
+ */
+static void
+restarted(int ups, gint64 last, gint64 t)
+{
+    struct ups *u = &upss[ups];
+
+    gap_all(ups, t);
+    span_end(u, last != 0 ? last : t);
+    if (last != 0 && last < t)
+        span_add(u, SPAN_OFF, last, t);
+    u->started = t;
+}
+
 /* Read a UPS's history back in at start, from the files of the days the
  * history covers, oldest first.
  */
@@ -1049,7 +1159,7 @@ load_history(int ups)
     char *dir, *path, day[16], **f, *line = NULL;
     char *saved;
     GPtrArray *hdr;
-    gint64 now, t0, t;
+    gint64 now, t0, t, last = 0;
     size_t cap = 0;
     struct tm tm;
     time_t tt;
@@ -1097,16 +1207,40 @@ load_history(int ups)
             }
 
             t = g_ascii_strtoll(f[0], NULL, 10);
-            if (t < t0 || t > now) {
+            if (t > now) {
                 g_strfreev(f);
                 continue;
             }
 
-            if (f[1] != NULL && (strcmp(f[1], "DOWN") == 0 ||
-                                 strcmp(f[1], "START") == 0)) {
+            /* A start of nutgraph: it wasn't running since its STOP line, or
+             * else (killed, crashed) since the last line before
+             */
+            if (f[1] != NULL && strcmp(f[1], "START") == 0) {
+                if (t >= t0)
+                    restarted(ups, last, t);
+                last = t;
+                g_strfreev(f);
+                continue;
+            }
+            if (f[1] == NULL || strcmp(f[1], "DEVICE") != 0)
+                last = t;
+            if (t < t0) {
+                g_strfreev(f);
+                continue;
+            }
+
+            if (f[1] != NULL && strcmp(f[1], "STOP") == 0) {
+                span_end(u, t);
+                g_strfreev(f);
+                continue;
+            }
+
+            if (f[1] != NULL && strcmp(f[1], "DOWN") == 0) {
                 gap_all(ups, t);
-                if (strcmp(f[1], "DOWN") == 0 && u->down == 0)
+                if (u->down == 0)
                     u->down = u->last_ok != 0 ? u->last_ok : t;
+                if (!span_open(u))
+                    span_down(u, t);
                 g_strfreev(f);
                 continue;
             }
@@ -1132,6 +1266,7 @@ load_history(int ups)
                 if (*f[i] != '\0')
                     append(find_series(ups, g_ptr_array_index(hdr, i - 1)), t,
                            g_ascii_strtod(f[i], NULL));
+            span_end(u, t);
             u->last_ok = t;
             u->down = 0;
             g_strfreev(f);
@@ -1147,8 +1282,7 @@ load_history(int ups)
     else
         g_free(saved);
 
-    /* nutgraph wasn't running from the last line until now: a gap */
-    gap_all(ups, now);
+    restarted(ups, last, now);
     log_mark(u, now, "START", NULL);
 }
 
@@ -1182,16 +1316,20 @@ store(gpointer data)
         gap_missing(r->ups, r->t);
 
     /* A failed reading marks a gap in each of the UPS's variables, and the
-     * start of the outage in its history file.  The UPS has been down since
-     * its last good reading, if there was one (maybe before a restart).
+     * outage in its history file: a DOWN line each time, so the file shows
+     * nutgraph was running and the UPS down (not nutgraph stopped).  The
+     * UPS has been down since its last good reading, if there was one (maybe
+     * before a restart); its red band starts there, or at the restart.
      */
     if (r->err != NULL) {
         gap_all(r->ups, r->t);
-        if (u->down == 0) {
+        if (u->down == 0)
             u->down = u->last_ok != 0 ? u->last_ok : r->t;
-            log_mark(u, r->t, "DOWN", r->err);
-        }
+        if (!span_open(u))
+            span_down(u, r->t);
+        log_mark(u, r->t, "DOWN", r->err);
     } else {
+        span_end(u, r->t);
         u->down = 0;
         u->last_ok = r->t;
     }
@@ -1355,6 +1493,129 @@ struct frame {
     gint64  t0, now, hover_t;
 };
 
+/* A UPS's outages as bands across a panel, behind its lines: light red where
+ * the UPS didn't answer (a fact: nutgraph was looking), hatched grey where
+ * nutgraph wasn't running (unknown: nobody was).  They reach halfway from the
+ * top and bottom grid lines to the panel's frame.  The hatching is anchored
+ * to the time axis, so it moves along with its band.
+ */
+static void
+draw_bands(cairo_t *cr, const struct frame *f, int ups, double py, double ph)
+{
+    struct span *sp;
+    double x0, x1, top, bottom, scale, phase, hx;
+    guint i;
+
+    if (upss[ups].spans == NULL)
+        return;
+    top = py + 14 / 2;              /* the top grid line is 14 down */
+    bottom = py + ph - 10 / 2;      /* the bottom one 10 up */
+    scale = (f->right - f->left) / (double)(f->now - f->t0);
+    phase = fmod(f->left - (double)f->t0 * scale, HATCH);
+    if (phase < 0)
+        phase += HATCH;
+    for (i = 0; i < upss[ups].spans->len; i++) {
+        sp = &g_array_index(upss[ups].spans, struct span, i);
+        if ((sp->to != 0 && sp->to < f->t0) || sp->from > f->now)
+            continue;
+        x0 = f->left + (double)(MAX(sp->from, f->t0) - f->t0) /
+            (f->now - f->t0) * (f->right - f->left);
+        x1 = f->left + (double)((sp->to != 0 ? sp->to : f->now) - f->t0) /
+            (f->now - f->t0) * (f->right - f->left);
+        cairo_rectangle(cr, round(x0), round(top), MAX(round(x1) - round(x0), 1),
+                        round(bottom) - round(top));
+        if (sp->kind == SPAN_DOWN) {
+            cairo_set_source_rgba(cr, 0.85, 0.10, 0.10, 0.12);
+            cairo_fill(cr);
+            continue;
+        }
+
+        /* Not running: a faint tint, and lines at 45 degrees over it */
+        cairo_set_source_rgba(cr, 0.45, 0.47, 0.50, 0.07);
+        cairo_fill_preserve(cr);
+        cairo_save(cr);
+        cairo_clip(cr);
+        cairo_set_source_rgba(cr, 0.45, 0.47, 0.50, 0.40);
+        cairo_set_line_width(cr, 1);
+        hx = phase + floor((x0 - (bottom - top) - phase) / HATCH) * HATCH;
+        for (; hx <= x1; hx += HATCH) {
+            cairo_move_to(cr, hx, bottom);
+            cairo_line_to(cr, hx + (bottom - top), top);
+        }
+        cairo_stroke(cr);
+        cairo_restore(cr);
+    }
+}
+
+/* A length of time, roughly: 45 s, 17 min, 4 h 11 min, 2 d 3 h.
+ */
+static void
+fmt_length(char *buf, size_t len, gint64 secs)
+{
+    if (secs < 60)
+        snprintf(buf, len, "%d s", (int)secs);
+    else if (secs < 3600)
+        snprintf(buf, len, "%d min", (int)(secs / 60));
+    else if (secs < 86400)
+        snprintf(buf, len, "%d h %d min", (int)(secs / 3600),
+                 (int)(secs % 3600 / 60));
+    else
+        snprintf(buf, len, "%d d %d h", (int)(secs / 86400),
+                 (int)(secs % 86400 / 3600));
+}
+
+/* The pointer over an outage of a UPS: what it was, from when to when and
+ * how long, in a box next to the pointer, halfway down the UPS's graph.
+ */
+static void
+draw_span_info(cairo_t *cr, const struct frame *f, int ups, double top,
+               double bottom)
+{
+    struct span *sp = NULL;
+    cairo_text_extents_t te;
+    char from[32], to[32], length[32], msg[128];
+    gint64 end;
+    double x;
+    guint i;
+
+    if (upss[ups].spans == NULL || hover_x < f->left || hover_x > f->right)
+        return;
+    for (i = 0; i < upss[ups].spans->len; i++) {
+        sp = &g_array_index(upss[ups].spans, struct span, i);
+        end = sp->to != 0 ? sp->to : f->now;
+        if (f->hover_t >= sp->from && f->hover_t <= end)
+            break;
+        sp = NULL;
+    }
+    if (sp == NULL)
+        return;
+
+    fmt_since(from, sizeof(from), sp->from);
+    fmt_length(length, sizeof(length), end - sp->from);
+    if (sp->to == 0) {
+        snprintf(msg, sizeof(msg), "down since %s, %s", from, length);
+    } else {
+        fmt_since(to, sizeof(to), sp->to);
+        snprintf(msg, sizeof(msg), "%s %s to %s, %s",
+                 sp->kind == SPAN_DOWN ? "down" : "nutgraph not running",
+                 from, to, length);
+    }
+
+    cairo_text_extents(cr, msg, &te);
+    x = hover_x + 8;
+    if (x + te.x_advance + 6 > f->right)
+        x = hover_x - 8 - te.x_advance;    /* no room right of the pointer */
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
+    cairo_rectangle(cr, x - 4, (top + bottom) / 2 - 12, te.x_advance + 8, 17);
+    cairo_fill(cr);
+    if (sp->kind == SPAN_DOWN)
+        cairo_set_source_rgb(cr, 0.80, 0.0, 0.0);
+    else
+        cairo_set_source_rgb(cr, 0.35, 0.38, 0.42);
+    cairo_move_to(cr, x, (top + bottom) / 2);
+    cairo_show_text(cr, msg);
+}
+
 /* One panel: the ticked variables of one UPS in one unit, ph high at py.
  */
 static void
@@ -1426,6 +1687,8 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
     hi = ceil(vhi / step - 1e-9) * step;
     if (lo == hi)
         hi = lo + step;
+
+    draw_bands(cr, f, ups, py, ph);
 
     /* Grid and y labels */
     cairo_set_line_width(cr, 1);
@@ -1610,7 +1873,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
     struct frame f;
     gboolean has[MAXUPS][NGROUPS];
     gboolean empty[MAXUPS];
-    double width, height, top, bottom, ph, py, x, tstep, tick;
+    double width, height, top, bottom, ph, py, x, tstep, tick, gtop;
     int npanels, ntitles, u, g;
     char tbuf[16];
     cairo_text_extents_t te;
@@ -1732,6 +1995,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
                                CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, 11);
         py += 22;
+        gtop = py;
 
         /* A UPS not read yet: an empty panel, so the layout doesn't jump when
          * its first reading comes in.
@@ -1740,6 +2004,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             const char *msg = upss[u].down != 0 ? "no readings yet" :
                 "waiting for the first reading";
 
+            draw_bands(cr, &f, u, py, ph);
             cairo_set_source_rgb(cr, 0.70, 0.73, 0.77);
             cairo_set_line_width(cr, 1);
             cairo_rectangle(cr, f.left + 0.5, round(py) + 0.5,
@@ -1751,6 +2016,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
                           py + ph / 2 + 4);
             cairo_show_text(cr, msg);
             py += ph;
+            draw_span_info(cr, &f, u, py - ph, py);
             continue;
         }
 
@@ -1760,6 +2026,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             draw_panel(cr, &f, u, g, py, ph);
             py += ph;
         }
+        draw_span_info(cr, &f, u, gtop, py);
     }
 
     /* Time axis */
@@ -2022,6 +2289,9 @@ main(int argc, char *argv[])
         gtk_window_move(GTK_WINDOW(win), x, y);
     g_signal_connect(win, "delete-event", G_CALLBACK(closing), NULL);
     g_signal_connect(win, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    g_unix_signal_add(SIGHUP, killed, NULL);
+    g_unix_signal_add(SIGINT, killed, NULL);
+    g_unix_signal_add(SIGTERM, killed, NULL);
 
     mainpaned = paned = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL);
     gtk_container_add(GTK_CONTAINER(win), paned);
