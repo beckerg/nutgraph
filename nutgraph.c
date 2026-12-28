@@ -1413,7 +1413,8 @@ nice_step(double range, int ticks)
     return f * mag;
 }
 
-/* The next round step up from step: 1 -> 2 -> 5 -> 10 times a power of ten.
+/* The next round step up from step: 1 -> 2 -> 2.5 -> 5 -> 10 times a power
+ * of ten.
  */
 static double
 next_step(double step)
@@ -1424,18 +1425,27 @@ next_step(double step)
     f = step / mag;
     if (f < 1.5)
         return 2 * mag;
+    if (f < 2.25)
+        return 2.5 * mag;
     if (f < 3.5)
         return 5 * mag;
     return 10 * mag;
 }
 
+/* A value with as many decimals as the step it is on has, at most 3: 25 and
+ * 2.5 and 0.25 need 0, 1 and 2.
+ */
 static void
 fmt_value(char *buf, size_t len, double v, double step)
 {
-    int digits;
+    double scaled = step;
+    int digits = 0;
 
-    digits = step >= 1 ? 0 : (int)ceil(-log10(step));
-    snprintf(buf, len, "%.*f", digits > 3 ? 3 : digits, v);
+    while (digits < 3 && fabs(scaled - round(scaled)) > 1e-6 * scaled) {
+        scaled *= 10;
+        digits++;
+    }
+    snprintf(buf, len, "%.*f", digits, v);
 }
 
 /* The value of a series at time t: the reading at or just before t.
@@ -1626,11 +1636,11 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
     cairo_text_extents_t te;
     double lo, hi, step, v, x, y;
     char buf[64], vbuf[32], nbuf[16];
-    double vlo, vhi, best, bestmin, first;
+    double vlo, vhi;
     double namew, valw;
     gint64 t;
     guint i, j;
-    int n, minsteps, maxsteps, nlines, pass, cnt, col = 0, pcol;
+    int n, nsteps, nlines, pass, cnt, col = 0, pcol;
     double px, ymin, ymax, ylast;
 
     /* The range of the visible readings */
@@ -1658,35 +1668,29 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
         lo -= 1;
         hi += 1;
     }
-    /* The grid: at least GRID_MIN lines whatever the panel's height, and
-     * more as fit with GRID_PX pixels between them, at most 9; on a round
-     * step (1, 2, 5 times a power of ten): the largest round step no larger
-     * than the range that gives enough lines and not too many, or failing
-     * that the largest that gives enough.
+    /* The grid: the same number of lines in every panel of a height, as many
+     * as fit with GRID_PX pixels between them, at least GRID_MIN and at most
+     * 9; on the smallest round step (1, 2, 2.5, 5 times a power of ten) that
+     * holds the readings in that many intervals.  The intervals left over go
+     * half below and half above, so the lines stay centered, but not below
+     * zero when no reading is.
      */
-    minsteps = GRID_MIN - 1;
-    maxsteps = (int)((ph - 24) / GRID_PX);
-    if (maxsteps < minsteps)
-        maxsteps = minsteps;
-    if (maxsteps > 8)
-        maxsteps = 8;
+    nsteps = (int)((ph - 24) / GRID_PX);
+    if (nsteps < GRID_MIN - 1)
+        nsteps = GRID_MIN - 1;
+    if (nsteps > 8)
+        nsteps = 8;
     vlo = lo;
     vhi = hi;
-    best = bestmin = 0;
-    first = nice_step(vhi - vlo, 16);
-    for (step = first; step <= vhi - vlo + 1e-9; step = next_step(step)) {
+    for (step = nice_step(vhi - vlo, 16); ; step = next_step(step)) {
         n = (int)(ceil(vhi / step - 1e-9) - floor(vlo / step + 1e-9));
-        if (n >= minsteps) {
-            bestmin = step;
-            if (n <= maxsteps)
-                best = step;
-        }
+        if (n <= nsteps)
+            break;
     }
-    step = best > 0 ? best : bestmin > 0 ? bestmin : first;
-    lo = floor(vlo / step + 1e-9) * step;
-    hi = ceil(vhi / step - 1e-9) * step;
-    if (lo == hi)
-        hi = lo + step;
+    lo = (floor(vlo / step + 1e-9) - (nsteps - n) / 2) * step;
+    if (lo < 0 && vlo >= 0)
+        lo = 0;
+    hi = lo + nsteps * step;
 
     draw_bands(cr, f, ups, py, ph);
 
