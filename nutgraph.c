@@ -51,12 +51,19 @@
  * doesn't answer doesn't hold up the others.  A UPS not read yet gets a
  * placeholder: its name over an empty panel.
  *
+ * The graph's title gives the UPS's maker and model, and its sidebar
+ * tooltip the serial number.  If another device starts answering under a
+ * UPS's name (cables switched, the UPS replaced), its lines break and a
+ * dashed orange line marks the change; a variable the UPS stops reporting
+ * gets a gap too.
+ *
  * The UPSes, the variables ticked, the sections open, the interval, the
- * history kept, the time window and the window's size and position are saved
- * in ~/.config/nutgraph/nutgraph.conf a second after each change and on
- * closing, and come back at the next start (the position only if it is still
- * on a monitor); a UPS list or -i, -k, -v or -w on the command line beats the
- * saved ones.  A UPS starts folded unless it was left open.
+ * history kept, the time window, the window's size and position, and the
+ * device each UPS was last seen to be are saved in
+ * ~/.config/nutgraph/nutgraph.conf a second after each change and on closing,
+ * and come back at the next start (the position only if it is still on a
+ * monitor); a UPS list or -i, -k, -v or -w on the command line beats the saved
+ * ones.  A UPS starts folded unless it was left open.
  */
 #include <sys/types.h>
 
@@ -101,6 +108,9 @@ struct ups {
     GHashTable         *sections;   /* category -> its box */
     gint64              down;       /* unreachable since (s), 0 if not */
     gint64              last_ok;    /* time of the last good reading */
+    gboolean            fallback;   /* default ticks checked */
+    char               *ident;      /* "mfr model / serial" of the device */
+    GArray             *changes;    /* times the device changed (gint64) */
     FILE               *log;        /* today's history file, or NULL */
     char                logday[16]; /* its date, YYYY-MM-DD */
     GPtrArray          *loghdr;     /* the variables in its last header */
@@ -128,6 +138,9 @@ struct reading {
     gint64      t;
     GPtrArray  *pairs;  /* struct pair */
     char       *err;
+    char       *mfr;    /* device.mfr, or ups.mfr */
+    char       *model;  /* device.model, or ups.model */
+    char       *serial; /* device.serial, or ups.serial */
 };
 
 static struct ups   upss[MAXUPS];
@@ -332,7 +345,34 @@ numeric(const char *s, double *d)
     return *end == '\0';
 }
 
-/* One reading of every numeric variable of a UPS.
+/* Keep the text variables that tell which device a UPS is: its maker, model
+ * and serial number, from device.* or else ups.*.  Takes value when it keeps
+ * it.
+ */
+static gboolean
+keep_text(struct reading *r, const char *name, char *value)
+{
+    char **slot = NULL;
+
+    if (strcmp(name, "device.mfr") == 0 ||
+        (strcmp(name, "ups.mfr") == 0 && r->mfr == NULL))
+        slot = &r->mfr;
+    else if (strcmp(name, "device.model") == 0 ||
+             (strcmp(name, "ups.model") == 0 && r->model == NULL))
+        slot = &r->model;
+    else if (strcmp(name, "device.serial") == 0 ||
+             (strcmp(name, "ups.serial") == 0 && r->serial == NULL))
+        slot = &r->serial;
+    if (slot == NULL)
+        return FALSE;
+
+    g_free(*slot);
+    *slot = g_strstrip(value);
+    return TRUE;
+}
+
+/* One reading of every numeric variable of a UPS, and of the variables that
+ * say which device it is.
  */
 static struct reading *
 nut_read(int i)
@@ -371,6 +411,9 @@ nut_read(int i)
                 p->var = name;
                 p->val = d;
                 g_ptr_array_add(r->pairs, p);
+            } else if (keep_text(r, name, value)) {
+                value = NULL;       /* the reading has it now */
+                g_free(name);
             } else
                 g_free(name);
             g_free(value);
@@ -450,6 +493,8 @@ save_conf(void)
         group = g_strdup_printf("ups %s", upss[u].spec);
         g_key_file_set_boolean(kf, group, "open",
                                gtk_expander_get_expanded(GTK_EXPANDER(upss[u].exp)));
+        if (upss[u].ident != NULL)
+            g_key_file_set_string(kf, group, "device", upss[u].ident);
         if (upss[u].sections == NULL) {
             /* No reading yet: keep what was saved
              */
@@ -602,6 +647,7 @@ load_ups_conf(GKeyFile *kf, int u)
     upss[u].opened = g_key_file_get_string_list(kf, group, "opened", NULL,
                                                 NULL);
     upss[u].open = g_key_file_get_boolean(kf, group, "open", NULL);
+    upss[u].ident = g_key_file_get_string(kf, group, "device", NULL);
     g_free(group);
 }
 
@@ -728,6 +774,41 @@ fmt_since(char *buf, size_t len, gint64 since)
         strftime(buf, len, "%b %e %T", &tm);
 }
 
+/* The default ticks (ups.realpower, ups.power) find nothing on a UPS that
+ * doesn't report power, as many smaller ones don't: tick ups.load instead,
+ * which nearly all report.  Once per UPS, as soon as its variables are known,
+ * and only with the defaults (no -v, no saved ticks for it).
+ */
+static void
+default_ticks(int ups)
+{
+    struct ups *u = &upss[ups];
+    struct series *s, *load = NULL;
+    guint i;
+
+    if (u->fallback || u->sections == NULL)
+        return;
+    u->fallback = TRUE;
+    if (vflag || u->ticked != NULL)
+        return;
+
+    for (i = 0; i < series->len; i++) {
+        s = g_ptr_array_index(series, i);
+        if (s->ups != ups)
+            continue;
+        if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(s->check)))
+            return;                 /* something is ticked already */
+        if (strcmp(s->var, "ups.load") == 0)
+            load = s;
+    }
+
+    if (load != NULL) {
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(load->check), TRUE);
+        gtk_expander_set_expanded(GTK_EXPANDER(gtk_widget_get_parent(
+                                  gtk_widget_get_parent(load->check))), TRUE);
+    }
+}
+
 /* Add a reading to a series, and drop the ones older than the history.
  */
 static void
@@ -790,6 +871,16 @@ log_file(struct ups *u, gint64 now)
     u->log = fopen(path, "a");
     if (u->log == NULL)
         warn("%s", path);
+
+    /* Each day's file starts with which device it is, so a file stands on
+     * its own once the earlier ones are gone.
+     */
+    if (u->log != NULL && u->ident != NULL) {
+        char *id = g_strdelimit(g_strdup(u->ident), ",\n", ';');
+
+        fprintf(u->log, "%jd,DEVICE,%s\n", (intmax_t)now, id);
+        g_free(id);
+    }
     g_free(path);
     snprintf(u->logday, sizeof(u->logday), "%s", day);
 
@@ -892,6 +983,62 @@ gap_all(int ups, gint64 t)
     }
 }
 
+/* A gap in each variable a good reading didn't report, once: it stopped
+ * reporting it (another device on the cable, or a driver change).
+ */
+static void
+gap_missing(int ups, gint64 t)
+{
+    struct series *s;
+    double gap = NAN;
+    guint i;
+
+    for (i = 0; i < series->len; i++) {
+        s = g_ptr_array_index(series, i);
+        if (s->ups == ups && s->t->len > 0 &&
+            g_array_index(s->t, gint64, s->t->len - 1) != t &&
+            !isnan(g_array_index(s->v, double, s->v->len - 1)))
+            append(s, t, gap);
+    }
+}
+
+/* Which device a UPS is, from its maker, model and serial number.  When it
+ * changes, another device is answering under the UPS's name (cables switched,
+ * a UPS replaced): the lines break there, the change is marked in its graph,
+ * and the history file gets a DEVICE line, as it does when a UPS is first
+ * seen.  live is FALSE while reading the history back in, which only replays.
+ */
+static void
+device(int ups, gint64 t, const char *mfr, const char *model,
+       const char *serial, gboolean live)
+{
+    struct ups *u = &upss[ups];
+    char *id;
+
+    if (model == NULL && serial == NULL)
+        return;                     /* the UPS doesn't say */
+
+    id = g_strdup_printf("%s%s%s%s%s", mfr != NULL ? mfr : "",
+                         mfr != NULL ? " " : "", model != NULL ? model : "",
+                         serial != NULL && *serial != '\0' ? " / " : "",
+                         serial != NULL ? serial : "");
+    if (u->ident != NULL && strcmp(u->ident, id) == 0) {
+        g_free(id);
+        return;
+    }
+
+    if (u->ident != NULL) {
+        gap_all(ups, t);
+        if (u->changes == NULL)
+            u->changes = g_array_new(FALSE, FALSE, sizeof(gint64));
+        g_array_append_val(u->changes, t);
+    }
+    if (live)
+        log_mark(u, t, "DEVICE", id);
+    g_free(u->ident);
+    u->ident = id;
+}
+
 /* Read a UPS's history back in at start, from the files of the days the
  * history covers, oldest first.
  */
@@ -900,6 +1047,7 @@ load_history(int ups)
 {
     struct ups *u = &upss[ups];
     char *dir, *path, day[16], **f, *line = NULL;
+    char *saved;
     GPtrArray *hdr;
     gint64 now, t0, t;
     size_t cap = 0;
@@ -913,6 +1061,13 @@ load_history(int ups)
     t0 = now - history;
     dir = log_dir(u);
     hdr = g_ptr_array_new_with_free_func(g_free);
+
+    /* The device saved in the config is the last one seen; the history
+     * starts from nothing, so its own DEVICE lines don't count as changes
+     * against it, and the config's is the fallback if it has none.
+     */
+    saved = u->ident;
+    u->ident = NULL;
 
     for (d = keep + 1; d >= 0; d--) {
         tt = (time_t)(now - (gint64)d * 24 * 60 * 60);
@@ -956,6 +1111,23 @@ load_history(int ups)
                 continue;
             }
 
+            /* Which device it was: a different one than before is a change */
+            if (f[1] != NULL && strcmp(f[1], "DEVICE") == 0) {
+                if (f[2] != NULL && u->ident != NULL &&
+                    strcmp(u->ident, f[2]) != 0) {
+                    gap_all(ups, t);
+                    if (u->changes == NULL)
+                        u->changes = g_array_new(FALSE, FALSE, sizeof(gint64));
+                    g_array_append_val(u->changes, t);
+                }
+                if (f[2] != NULL) {
+                    g_free(u->ident);
+                    u->ident = g_strdup(f[2]);
+                }
+                g_strfreev(f);
+                continue;
+            }
+
             for (i = 1; f[i] != NULL && i - 1 < hdr->len; i++)
                 if (*f[i] != '\0')
                     append(find_series(ups, g_ptr_array_index(hdr, i - 1)), t,
@@ -970,6 +1142,10 @@ load_history(int ups)
     free(line);
     g_ptr_array_free(hdr, TRUE);
     g_free(dir);
+    if (u->ident == NULL)
+        u->ident = saved;
+    else
+        g_free(saved);
 
     /* nutgraph wasn't running from the last line until now: a gap */
     gap_all(ups, now);
@@ -987,14 +1163,23 @@ store(gpointer data)
     struct tm tm;
     time_t t;
 
-    if (r->err == NULL)
+    if (r->err == NULL) {
+        device(r->ups, r->t, r->mfr, r->model, r->serial, TRUE);
         log_reading(u, r);
+    }
     for (i = 0; i < r->pairs->len; i++) {
         p = g_ptr_array_index(r->pairs, i);
         append(find_series(r->ups, p->var), r->t, p->val);
         g_free(p->var);
         g_free(p);
     }
+
+    /* A variable the UPS no longer reports (another device on the cable, or
+     * a driver change) gets a gap too, so its legend doesn't go on showing
+     * its last value.
+     */
+    if (r->err == NULL)
+        gap_missing(r->ups, r->t);
 
     /* A failed reading marks a gap in each of the UPS's variables, and the
      * start of the outage in its history file.  The UPS has been down since
@@ -1010,6 +1195,7 @@ store(gpointer data)
         u->down = 0;
         u->last_ok = r->t;
     }
+    default_ticks(r->ups);
 
     t = (time_t)r->t;
     localtime_r(&t, &tm);
@@ -1025,13 +1211,16 @@ store(gpointer data)
     }
     gtk_label_set_markup(GTK_LABEL(u->status), text);
 
-    /* The error itself can be long: it goes in the tooltip, so it doesn't
-     * widen the sidebar.
+    /* The tooltip: the error, which can be long and would widen the sidebar,
+     * or else which device it is.
      */
-    gtk_widget_set_tooltip_text(u->status, r->err);
+    gtk_widget_set_tooltip_text(u->status, r->err != NULL ? r->err : u->ident);
     g_free(text);
     g_ptr_array_free(r->pairs, TRUE);
     g_free(r->err);
+    g_free(r->mfr);
+    g_free(r->model);
+    g_free(r->serial);
     g_free(r);
     gtk_widget_queue_draw(area);
     return G_SOURCE_REMOVE;
@@ -1327,6 +1516,28 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
         }
         cairo_stroke(cr);
     }
+
+    /* Where another device started answering under this UPS's name: a
+     * dashed orange line through the panel.
+     */
+    if (upss[ups].changes != NULL) {
+        static const double dash[] = { 4, 3 };
+
+        cairo_set_source_rgb(cr, 0.92, 0.45, 0.05);
+        cairo_set_line_width(cr, 1.2);
+        cairo_set_dash(cr, dash, 2, 0);
+        for (j = 0; j < upss[ups].changes->len; j++) {
+            t = g_array_index(upss[ups].changes, gint64, j);
+            if (t < f->t0 || t > f->now)
+                continue;
+            x = f->left + (double)(t - f->t0) / (f->now - f->t0) *
+                (f->right - f->left);
+            cairo_move_to(cr, round(x) + 0.5, py);
+            cairo_line_to(cr, round(x) + 0.5, py + ph);
+            cairo_stroke(cr);
+        }
+        cairo_set_dash(cr, NULL, 0, 0);
+    }
     cairo_restore(cr);
 
     /* Legend, one line per variable, with the latest values or those under
@@ -1470,17 +1681,52 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
         cairo_select_font_face(cr, "DejaVu Sans",
                                CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
         cairo_move_to(cr, f.left, py + 16);
-        if (upss[u].down != 0) {
-            char title[112], since[32];
-
-            fmt_since(since, sizeof(since), upss[u].down);
-            snprintf(title, sizeof(title), "%s: down since %s", upss[u].label,
-                     since);
+        if (upss[u].down != 0)
             cairo_set_source_rgb(cr, 0.80, 0.0, 0.0);
-            cairo_show_text(cr, title);
-        } else {
+        else
             cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
-            cairo_show_text(cr, upss[u].label);
+        cairo_show_text(cr, upss[u].label);
+
+        /* Which device it is, after the name: maker and model, without the
+         * serial number (that is in the sidebar's tooltip)
+         */
+        if (upss[u].ident != NULL) {
+            char *model = g_strdup(upss[u].ident), *sl = strstr(model, " / ");
+
+            if (sl != NULL)
+                *sl = '\0';
+            cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                                   CAIRO_FONT_WEIGHT_NORMAL);
+            cairo_set_font_size(cr, 11);
+            cairo_set_source_rgb(cr, 0.45, 0.48, 0.52);
+            cairo_show_text(cr, "   ");
+            cairo_show_text(cr, model);
+            g_free(model);
+        }
+
+        /* A UPS that doesn't answer: "down since ..." centered over its graph,
+         * or after the model if that leaves no room, fading in and out every
+         * second.  The window is redrawn every second anyway (the time axis
+         * moves), so the blink costs nothing extra.
+         */
+        if (upss[u].down != 0) {
+            char since[32], msg[64];
+            double endx, mx, alpha;
+
+            cairo_get_current_point(cr, &endx, &mx);
+            fmt_since(since, sizeof(since), upss[u].down);
+            snprintf(msg, sizeof(msg), "down since %s", since);
+            cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                                   CAIRO_FONT_WEIGHT_BOLD);
+            cairo_set_font_size(cr, 12.5);
+            cairo_text_extents(cr, msg, &te);
+            mx = (f.left + f.right - te.x_advance) / 2;
+            if (mx < endx + 24)
+                mx = endx + 24;
+            alpha = f.now % 2 == 0 ? 1.0 : 0.35;
+            cairo_set_source_rgba(cr, 0.80, 0.0, 0.0, alpha);
+            cairo_move_to(cr, mx, py + 16);
+            cairo_show_text(cr, msg);
         }
         cairo_select_font_face(cr, "DejaVu Sans",
                                CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
@@ -1862,8 +2108,10 @@ main(int argc, char *argv[])
     g_timeout_add_seconds(1, tick, NULL);
 
     /* The history of last time, from the files, before the first reading */
-    for (i = 0; i < nups; i++)
+    for (i = 0; i < nups; i++) {
         load_history(i);
+        default_ticks(i);
+    }
 
     /* One reader thread per UPS, so a host that doesn't answer doesn't
      * hold up the readings of the others.

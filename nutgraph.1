@@ -1,7 +1,7 @@
 .\" Copyright (c) 2026 Greg Becker.  All rights reserved.
 .\" See the LICENSE file for the terms (BSD 2-Clause).
 .\"
-.Dd December 27, 2026
+.Dd December 28, 2026
 .Dt NUTGRAPH 1
 .Os
 .Sh NAME
@@ -54,7 +54,8 @@ gap for the time it was not running, and an outage keeps the time it began.
 A UPS that does not answer, because its host or
 .Xr upsd 8
 is down or its driver lost the UPS, turns red in the sidebar and over its
-graph, with the time it went down, and the date too from the next day on;
+graph, with the time it went down, and the date too from the next day on
+.Pq over the graph, centered and slowly blinking ;
 the error itself shows when the pointer rests on its name.
 Its lines break there and its legend shows a dash until it answers again;
 .Nm
@@ -63,6 +64,13 @@ Each UPS is read by a thread of its own, so one that does not answer does
 not hold up the others.
 A UPS that has not answered yet gets a placeholder graph, its name over an
 empty panel, so the layout does not jump when it does.
+.Pp
+The graph's title gives the UPS's maker and model after its name, and its
+tooltip in the sidebar the serial number.
+If another device starts answering under a UPS's name, because cables were
+switched or the UPS replaced, its lines break there and a dashed orange line
+marks the change.
+A variable the UPS stops reporting gets a gap too, and a dash in the legend.
 .Pp
 The options are as follows:
 .Bl -tag -width "-v vars"
@@ -79,6 +87,9 @@ The time window offers as many days as are kept.
 .It Fl v Ar vars
 Variables ticked at start, separated by commas
 .Pq default Li ups.realpower,ups.power .
+A UPS that reports neither gets
+.Li ups.load
+ticked instead.
 .It Fl w Ar mins
 Minutes of history shown
 .Pq default 60 .
@@ -105,8 +116,9 @@ on localhost knows.
 .Bl -tag -width "~/.config/nutgraph/nutgraph.conf"
 .It Pa ~/.config/nutgraph/nutgraph.conf
 The UPSes, the variables ticked, the sections open, the interval, the
-history kept, the time window and the window's size and position
-(the position only if it is still on a monitor).
+history kept, the time window, the window's size and position (the
+position only if it is still on a monitor), and the device each UPS was
+last seen to be.
 .Nm
 saves them a second after each change and when its window closes, and
 restores them at the next start.
@@ -125,10 +137,15 @@ then each reading is a line of the time
 .Pq seconds since the epoch
 and the values.
 .Li DOWN
-marks the start of an outage, with the error, and
+marks the start of an outage, with the error,
 .Li START
 a start of
-.Nm .
+.Nm ,
+and
+.Li DEVICE
+the device answering under the UPS's name
+.Pq maker, model and serial number ,
+at the top of each file and whenever it changes.
 Files older than the history kept are deleted.
 .El
 .Sh EXAMPLES
