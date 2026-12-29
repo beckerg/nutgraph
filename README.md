@@ -13,7 +13,9 @@ nutgraph graphs the readings of one or more UPSes live, in a window: watts, volt
 - A sidebar with each UPS and its variables in sections by category (battery, input, output, ups...), each opened with a click; tick a variable to graph it. Every reading fetches all of a UPS's numeric variables, so a variable ticked later shows its history from the start.
 - The legend shows the latest values, or the values under the pointer.
 - One nutgraph per desktop session: starting it again, from the menu say, brings the running window to the front.
+- Where each UPS is, after its name in the sidebar: `location=` in its `[ups ...]` section, or else `device.location` from its NUT host (`override.device.location` in `ups.conf`).
 - Each graph's title shows the UPS's average power over the Range and, with `cost=` (per kWh) in the config, what it costs per day and month; `overhead=` adds the UPS's own losses (a power meter at its plug against `ups.realpower` gives the factor), globally or per UPS in its `[ups ...]` section.
+- A running total of the last 30 days under each UPS in the sidebar (kWh, and the cost with `cost=` set, plus how much of the 30 days was measured), from a small per-day energy log kept for good.
 - Dark graphs with a dark GTK theme, or set with `theme=dark` (or `light`) in the config.
 - Styles: lines from reading to reading (with a dot on each reading once they are far enough apart), steps that hold each reading until the next, or dots alone, nothing claimed between readings; Auto, the default, shows dots while the readings are a pixel or more apart and steps once they crowd closer.
 - The UPSes, the variables ticked, the open sections, the interval, the history kept, the time window, the style and the window's size and position are saved in `~/.config/nutgraph/nutgraph.conf` and come back at the next start.

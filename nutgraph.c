@@ -119,13 +119,16 @@ struct ups {
     GSocketClient      *client;     /* worker thread only */
     GSocketConnection  *conn;
     GDataInputStream   *in;
-    GtkWidget          *status;     /* main thread only */
+    GtkWidget          *head;       /* its name by the arrow (main thread) */
+    GtkWidget          *status;     /* and its readings under it */
     GtkWidget          *box;
     GHashTable         *sections;   /* category -> its box */
     gint64              down;       /* unreachable since (s), 0 if not */
     gint64              last_ok;    /* time of the last good reading */
     gboolean            fallback;   /* default ticks checked */
     char               *ident;      /* "mfr model / serial" of the device */
+    char               *location;   /* where it is, from the config, or NULL */
+    char               *nutloc;     /* or from NUT (device.location), or NULL */
     GArray             *changes;    /* times the device changed (gint64) */
     gint                ival;       /* auto: its own interval (s), atomic */
     int                 learned;    /* auto: the interval learned, 0 if none */
@@ -133,6 +136,10 @@ struct ups {
     int                 pollint;    /* its driver.parameter.pollinterval, or 0 */
     int                 pollfreq;   /* its driver.parameter.pollfreq, or 0 */
     double              overhead;   /* its own overhead, or 0 for the global one */
+    GArray             *edays;      /* energy per day (struct eday), oldest first */
+    gint64              etlast;     /* the last power reading counted, or 0 */
+    double              elast;      /* its power (W, before the overhead) */
+    char                esrc;       /* and where it came from: i, r or l */
     GArray             *spans;      /* outages, newest last (struct span) */
     gint64              started;    /* when nutgraph started reading it */
     FILE               *log;        /* today's history file, or NULL */
@@ -166,6 +173,17 @@ struct span {
 #define SPAN_DOWN   0
 #define SPAN_OFF    1
 
+/* A UPS's energy on a day, before the overhead: how many Wh, over how many
+ * seconds of readings, and from what: i for input.realpower (the wall), r
+ * for ups.realpower (its output), l for its load times its nominal power.
+ */
+struct eday {
+    char    day[12];    /* YYYY-MM-DD, local */
+    double  wh;
+    double  secs;
+    char    src;
+};
+
 struct pair {
     char   *var;
     double  val;
@@ -179,6 +197,7 @@ struct reading {
     char       *mfr;    /* device.mfr, or ups.mfr */
     char       *model;  /* device.model, or ups.model */
     char       *serial; /* device.serial, or ups.serial */
+    char       *location; /* device.location */
 };
 
 static struct ups   upss[MAXUPS];
@@ -195,7 +214,7 @@ static double       cost;              /* price of a kWh, 0 for no costs shown *
 static double       overhead = 1.0;    /* the wall's power over the UPS's output */
 static char        *currency;          /* shown before a cost ("$") */
 static GtkWidget   *area;
-static GtkWidget   *mainwin, *mainpaned, *rangebox;
+static GtkWidget   *mainwin, *mainpaned, *rangebox, *sidebox;
 static gboolean     vflag;                  /* -v given: it beats saved ticks */
 static char        *conf_path;
 static int          keep = 1;               /* -k: days of history kept */
@@ -269,6 +288,8 @@ static const int    windows[] = { 5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480
 #define NWINDOWS        (sizeof(windows) / sizeof(windows[0]))
 
 static void log_mark(struct ups *u, gint64 t, const char *what, const char *err);
+static gboolean energy_save_all(gpointer data);
+static gboolean fit_sidebar(gpointer data);
 
 static void
 usage(void)
@@ -444,8 +465,8 @@ numeric(const char *s, double *d)
 }
 
 /* Keep the text variables that tell which device a UPS is: its maker, model
- * and serial number, from device.* or else ups.*.  Takes value when it keeps
- * it.
+ * and serial number, from device.* or else ups.*.  And where it is, if its
+ * NUT host was told (device.location).  Takes value when it keeps it.
  */
 static gboolean
 keep_text(struct reading *r, const char *name, char *value)
@@ -461,6 +482,8 @@ keep_text(struct reading *r, const char *name, char *value)
     else if (strcmp(name, "device.serial") == 0 ||
              (strcmp(name, "ups.serial") == 0 && r->serial == NULL))
         slot = &r->serial;
+    else if (strcmp(name, "device.location") == 0)
+        slot = &r->location;
     if (slot == NULL)
         return FALSE;
 
@@ -588,8 +611,6 @@ save_conf(void)
     gtk_window_get_position(GTK_WINDOW(mainwin), &x, &y);
     g_key_file_set_integer(kf, "nutgraph", "x", x);
     g_key_file_set_integer(kf, "nutgraph", "y", y);
-    g_key_file_set_integer(kf, "nutgraph", "sidebar",
-                           gtk_paned_get_position(GTK_PANED(mainpaned)));
     specs = g_ptr_array_new();
     for (u = 0; u < nups; u++)
         g_ptr_array_add(specs, upss[u].spec);
@@ -609,6 +630,8 @@ save_conf(void)
             g_ascii_formatd(num, sizeof(num), "%g", upss[u].overhead);
             g_key_file_set_string(kf, group, "overhead", num);
         }
+        if (upss[u].location != NULL)
+            g_key_file_set_string(kf, group, "location", upss[u].location);
         if (upss[u].sections == NULL) {
             /* No reading yet: keep what was saved
              */
@@ -675,12 +698,54 @@ save_soon(void)
     save_pending = g_timeout_add(1000, save_now, NULL);
 }
 
+/* A UPS's name for the sidebar, in bold, and where it is after it: the
+ * config's location, or else its NUT host's.  For a span or a label.
+ */
+static char *
+head_markup(const struct ups *u)
+{
+    const char *loc = u->location != NULL ? u->location : u->nutloc;
+
+    if (loc == NULL || *loc == '\0')
+        return g_markup_printf_escaped("<b>%s</b>", u->label);
+    return g_markup_printf_escaped("<b>%s</b> (%s)", u->label, loc);
+}
+
+/* Line a UPS's readings up under its name, wherever the theme puts the name
+ * after the arrow.
+ */
+static void
+line_up(GtkWidget *w, GdkRectangle *a, gpointer data)
+{
+    struct ups *u = &upss[GPOINTER_TO_INT(data)];
+    gint x, y;
+
+    (void)a;
+    if (gtk_widget_translate_coordinates(w, u->exp, 0, 0, &x, &y) &&
+        gtk_widget_get_margin_start(u->status) != x)
+        gtk_widget_set_margin_start(u->status, x);
+}
+
+/* A UPS's categories show while it is open.
+ */
+static void
+show_open(void)
+{
+    int u;
+
+    for (u = 0; u < nups; u++)
+        gtk_widget_set_visible(upss[u].box,
+            gtk_expander_get_expanded(GTK_EXPANDER(upss[u].exp)));
+}
+
 static void
 expanded(GObject *o, GParamSpec *ps, gpointer data)
 {
     (void)o;
     (void)ps;
+    show_open();
     (void)data;
+    g_idle_add(fit_sidebar, GINT_TO_POINTER(TRUE));
     save_soon();
 }
 
@@ -699,6 +764,8 @@ closing(GtkWidget *w, GdkEvent *ev, gpointer data)
     }
     save_conf();                        /* the window's final size too */
 
+    energy_save_all(NULL);          /* the energy log too */
+
     /* The end of the readings, so the history knows where nutgraph stopped */
     now = g_get_real_time() / G_USEC_PER_SEC;
     for (u = 0; u < nups; u++)
@@ -714,6 +781,25 @@ killed(gpointer data)
 {
     closing(NULL, NULL, data);
     gtk_main_quit();
+    return G_SOURCE_REMOVE;
+}
+
+/* Fit the sidebar to what it shows: its controls and the UPSes, folded or
+ * open.  data is TRUE to let it narrow too (a UPS closed, at start), FALSE
+ * to only widen (a reading's text grew), so the graphs don't move each time
+ * a number gets shorter.  Run when idle, once the new sizes are known.
+ */
+static gboolean
+fit_sidebar(gpointer data)
+{
+    gint nat, now;
+
+    if (sidebox == NULL || mainpaned == NULL)
+        return G_SOURCE_REMOVE;
+    gtk_widget_get_preferred_width(sidebox, NULL, &nat);
+    now = gtk_paned_get_position(GTK_PANED(mainpaned));
+    if (nat > now || (GPOINTER_TO_INT(data) && nat != now))
+        gtk_paned_set_position(GTK_PANED(mainpaned), nat);
     return G_SOURCE_REMOVE;
 }
 
@@ -813,6 +899,11 @@ load_ups_conf(GKeyFile *kf, int u)
     d = g_key_file_get_double(kf, group, "overhead", NULL);
     if (d >= 1 && d <= 2)
         upss[u].overhead = d;       /* its own, measured */
+    upss[u].location = g_key_file_get_string(kf, group, "location", NULL);
+    if (upss[u].location != NULL && *g_strstrip(upss[u].location) == '\0') {
+        g_free(upss[u].location);
+        upss[u].location = NULL;
+    }
     g_free(group);
 }
 
@@ -1052,6 +1143,202 @@ static char *
 log_dir(const struct ups *u)
 {
     return g_build_filename(g_get_user_data_dir(), "nutgraph", u->spec, NULL);
+}
+
+/* The energy log: energy.csv next to the history files, one line per day
+ * ("2026-12-28,1312.4,86290,r": Wh before the overhead, seconds of readings,
+ * the source), kept for good.  The history files go after a few days; this
+ * is what adds up a month.  Kept in memory, written every ten minutes and
+ * when nutgraph ends.
+ */
+
+/* A UPS's entry for a day, made if it has none.
+ */
+static struct eday *
+eday_for(struct ups *u, const char *day)
+{
+    struct eday *e, ne;
+    guint i;
+
+    if (u->edays == NULL)
+        u->edays = g_array_new(FALSE, FALSE, sizeof(struct eday));
+    for (i = u->edays->len; i > 0; i--) {
+        e = &g_array_index(u->edays, struct eday, i - 1);
+        if (strcmp(e->day, day) == 0)
+            return e;
+        if (strcmp(e->day, day) < 0)
+            break;
+    }
+    memset(&ne, 0, sizeof(ne));
+    snprintf(ne.day, sizeof(ne.day), "%s", day);
+    g_array_insert_val(u->edays, i, ne);
+    return &g_array_index(u->edays, struct eday, i);
+}
+
+/* Add the energy between two power readings (the area under the straight
+ * line from w0 at t0 to w1 at t1) to the days it falls in, split at local
+ * midnights.
+ */
+static void
+energy_add(struct ups *u, gint64 t0, gint64 t1, double w0, double w1, char src)
+{
+    struct eday *e;
+    struct tm tm;
+    char day[12];
+    time_t tt;
+    gint64 mid, end;
+    double wm;
+
+    while (t0 < t1) {
+        tt = (time_t)t0;
+        localtime_r(&tt, &tm);
+        strftime(day, sizeof(day), "%F", &tm);
+        tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
+        tm.tm_mday++;
+        tm.tm_isdst = -1;
+        mid = (gint64)mktime(&tm);  /* the next local midnight */
+        end = MIN(t1, mid);
+        wm = w0 + (w1 - w0) * (double)(end - t0) / (double)(t1 - t0);
+        e = eday_for(u, day);
+        e->wh += (w0 + wm) / 2 * (double)(end - t0) / 3600;
+        e->secs += (double)(end - t0);
+        e->src = src;
+        w0 = wm;
+        t0 = end;
+    }
+}
+
+/* Read a UPS's energy log at start.
+ */
+static void
+energy_load(int ups)
+{
+    struct ups *u = &upss[ups];
+    char *dir, *path, *line = NULL, **f;
+    struct eday *e;
+    size_t cap = 0;
+    FILE *fp;
+
+    dir = log_dir(u);
+    path = g_build_filename(dir, "energy.csv", NULL);
+    fp = fopen(path, "r");
+    g_free(path);
+    g_free(dir);
+    if (fp == NULL)
+        return;
+
+    while (getline(&line, &cap, fp) > 0) {
+        g_strchomp(line);
+        f = g_strsplit(line, ",", -1);
+        if (g_strv_length(f) >= 4 && strlen(f[0]) == 10 &&
+            g_ascii_isdigit(f[0][0])) {
+            e = eday_for(u, f[0]);
+            e->wh = g_ascii_strtod(f[1], NULL);
+            e->secs = g_ascii_strtod(f[2], NULL);
+            e->src = f[3][0];
+        }
+        g_strfreev(f);
+    }
+    free(line);
+    fclose(fp);
+}
+
+/* Write a UPS's energy log: to a new file, then renamed over the old one, so
+ * a crash halfway leaves the old one whole.
+ */
+static void
+energy_save(int ups)
+{
+    struct ups *u = &upss[ups];
+    char *dir, *path, *tmp, wh[32], secs[32];
+    struct eday *e;
+    FILE *fp;
+    guint i;
+
+    if (u->edays == NULL || u->edays->len == 0)
+        return;
+    dir = log_dir(u);
+    g_mkdir_with_parents(dir, 0755);
+    path = g_build_filename(dir, "energy.csv", NULL);
+    tmp = g_strconcat(path, ".new", NULL);
+    if ((fp = fopen(tmp, "w")) != NULL) {
+        fprintf(fp, "date,wh,seconds,source\n");
+        for (i = 0; i < u->edays->len; i++) {
+            e = &g_array_index(u->edays, struct eday, i);
+            g_ascii_formatd(wh, sizeof(wh), "%.1f", e->wh);
+            g_ascii_formatd(secs, sizeof(secs), "%.0f", e->secs);
+            fprintf(fp, "%s,%s,%s,%c\n", e->day, wh, secs, e->src);
+        }
+        if (fclose(fp) == 0)
+            rename(tmp, path);
+        else
+            warn("%s", tmp);
+    } else {
+        warn("%s", tmp);
+    }
+    g_free(tmp);
+    g_free(path);
+    g_free(dir);
+}
+
+static gboolean
+energy_save_all(gpointer data)
+{
+    int u;
+
+    (void)data;
+    for (u = 0; u < nups; u++)
+        energy_save(u);
+    return G_SOURCE_CONTINUE;
+}
+
+/* The last 30 days of a UPS's energy for the sidebar, with the overhead:
+ * "30 d: 103 kWh · $16.50 (29.6 d)", the days in parentheses being how much
+ * of the 30 its readings cover.  Empty if it has none.
+ */
+static void
+energy_text(int ups, char *buf, size_t len)
+{
+    struct ups *u = &upss[ups];
+    struct eday *e;
+    double wh = 0, secs = 0, oh, kwh;
+    char from[12], money[48] = "", amount[32], cover[24];
+    gboolean est = FALSE;
+    struct tm tm;
+    time_t tt;
+    guint i;
+
+    *buf = '\0';
+    if (u->edays == NULL)
+        return;
+    tt = time(NULL) - 29 * 86400;
+    localtime_r(&tt, &tm);
+    strftime(from, sizeof(from), "%F", &tm);
+    oh = u->overhead > 0 ? u->overhead : overhead;
+    for (i = 0; i < u->edays->len; i++) {
+        e = &g_array_index(u->edays, struct eday, i);
+        if (strcmp(e->day, from) < 0)
+            continue;
+        wh += e->wh * (e->src == 'i' ? 1 : oh);
+        secs += e->secs;
+        est = est || e->src == 'l';
+    }
+    if (secs <= 0)
+        return;
+    kwh = wh / 1000;
+    if (cost > 0)
+        snprintf(money, sizeof(money), " \302\267 %s%.2f",
+                 currency != NULL ? currency : "$", kwh * cost);
+    if (kwh < 1)                    /* the first hours: Wh and hours */
+        snprintf(amount, sizeof(amount), "%.0f Wh", wh);
+    else
+        snprintf(amount, sizeof(amount), "%.*f kWh", kwh < 10 ? 1 : 0, kwh);
+    if (secs < 86400)
+        snprintf(cover, sizeof(cover), "%.1f h", secs / 3600);
+    else
+        snprintf(cover, sizeof(cover), "%.1f d", secs / 86400);
+    snprintf(buf, len, "30 d: %s%s%s (%s)", est ? "\342\211\210 " : "",
+             amount, money, cover);
 }
 
 /* Open today's file for a UPS, if it isn't already: at the first write and
@@ -1294,6 +1581,7 @@ device(int ups, gint64 t, const char *mfr, const char *model,
             u->changes = g_array_new(FALSE, FALSE, sizeof(gint64));
         g_array_append_val(u->changes, t);
         u->learned = 0;             /* another device: learn its interval */
+        u->etlast = 0;              /* and no energy across the change */
         u->learn_end = 0;
     }
     if (live)
@@ -1550,13 +1838,18 @@ store(gpointer data)
     struct series *s;
     gint64 gap;
     double last;
-    char when[16], since[32], *text;
+    double pin = NAN, preal = NAN, pload = NAN, pnom = NAN, w = NAN;
+    char src = 0, energy[96];
+    char when[16], since[32], *name, *head, *text;
     guint i;
     struct tm tm;
     time_t t;
 
     if (r->err == NULL) {
         device(r->ups, r->t, r->mfr, r->model, r->serial, TRUE);
+        g_free(u->nutloc);
+        u->nutloc = r->location;    /* where its NUT host says it is */
+        r->location = NULL;
         log_reading(u, r);
     }
     /* Each value; while the UPS learns its auto interval, the gap since the
@@ -1578,6 +1871,14 @@ store(gpointer data)
             }
         }
         append(s, r->t, p->val);
+        if (strcmp(p->var, "input.realpower") == 0)
+            pin = p->val;
+        else if (strcmp(p->var, "ups.realpower") == 0)
+            preal = p->val;
+        else if (strcmp(p->var, "ups.load") == 0)
+            pload = p->val;
+        else if (strcmp(p->var, "ups.realpower.nominal") == 0)
+            pnom = p->val;
         if (strcmp(p->var, "driver.parameter.pollinterval") == 0)
             u->pollint = (int)p->val;
         else if (strcmp(p->var, "driver.parameter.pollfreq") == 0)
@@ -1606,12 +1907,39 @@ store(gpointer data)
         if (!span_open(u))
             span_down(u, r->t);
         log_mark(u, r->t, "DOWN", r->err);
+        u->etlast = 0;              /* no energy across an outage */
     } else {
         span_end(u, r->t);
         u->down = 0;
         u->last_ok = r->t;
     }
     default_ticks(r->ups);
+
+    /* Its power for the energy log, from the best source it has, and the
+     * energy since its last reading (if that counted and came from the same
+     * source)
+     */
+    if (r->err == NULL) {
+        if (!isnan(pin)) {
+            w = pin;
+            src = 'i';
+        } else if (!isnan(preal)) {
+            w = preal;
+            src = 'r';
+        } else if (!isnan(pload) && !isnan(pnom)) {
+            w = pload * pnom / 100;
+            src = 'l';
+        }
+        if (src == 0) {
+            u->etlast = 0;
+        } else {
+            if (u->etlast != 0 && u->esrc == src && r->t > u->etlast)
+                energy_add(u, u->etlast, r->t, u->elast, w, src);
+            u->etlast = r->t;
+            u->elast = w;
+            u->esrc = src;
+        }
+    }
     pace(r->ups, r->t, r->err == NULL);
 
     t = (time_t)r->t;
@@ -1621,11 +1949,16 @@ store(gpointer data)
         const double *red = pal->alert;
 
         fmt_since(since, sizeof(since), u->down);
+        head = head_markup(u);
+        name = g_strdup_printf("<span foreground=\"#%02x%02x%02x\">%s</span>",
+                               (int)(red[0] * 255), (int)(red[1] * 255),
+                               (int)(red[2] * 255), head);
+        g_free(head);
         text = g_markup_printf_escaped("<span foreground=\"#%02x%02x%02x\">"
-                                       "<b>%s</b>\n<small>not answering "
-                                       "since %s</small></span>",
+                                       "<small>not answering since %s"
+                                       "</small></span>",
                                        (int)(red[0] * 255), (int)(red[1] * 255),
-                                       (int)(red[2] * 255), u->label, since);
+                                       (int)(red[2] * 255), since);
     } else {
         char rate[32] = "";
 
@@ -1637,21 +1970,38 @@ store(gpointer data)
             snprintf(rate, sizeof(rate), ", learning...");
         else if (g_atomic_int_get(&interval) == 0)
             snprintf(rate, sizeof(rate), ", every %d s", u->learned);
-        text = g_markup_printf_escaped("<b>%s</b>\n<small>read %s%s</small>",
-                                       u->label, when, rate);
+        name = head_markup(u);
+        text = g_markup_printf_escaped("<small>read %s%s</small>", when,
+                                       rate);
     }
+    /* The last 30 days' energy and cost under it, once there is some */
+    energy_text(r->ups, energy, sizeof(energy));
+    if (*energy != '\0') {
+        char *esc = g_markup_escape_text(energy, -1), *full;
+
+        full = g_strconcat(text, "\n<small>", esc, "</small>", NULL);
+        g_free(text);
+        g_free(esc);
+        text = full;
+    }
+    gtk_label_set_markup(GTK_LABEL(u->head), name);
     gtk_label_set_markup(GTK_LABEL(u->status), text);
+    gtk_widget_show(u->status);
+    g_idle_add(fit_sidebar, GINT_TO_POINTER(FALSE));
 
     /* The tooltip: the error, which can be long and would widen the sidebar,
      * or else which device it is.
      */
+    gtk_widget_set_tooltip_text(u->head, r->err != NULL ? r->err : u->ident);
     gtk_widget_set_tooltip_text(u->status, r->err != NULL ? r->err : u->ident);
+    g_free(name);
     g_free(text);
     g_ptr_array_free(r->pairs, TRUE);
     g_free(r->err);
     g_free(r->mfr);
     g_free(r->model);
     g_free(r->serial);
+    g_free(r->location);
     g_free(r);
     gtk_widget_queue_draw(area);
     return G_SOURCE_REMOVE;
@@ -2941,7 +3291,7 @@ main(int argc, char *argv[])
     gboolean iflag = FALSE, kflag = FALSE, wflag = FALSE;
     char buf[32], **specs;
     unsigned w, nwin;
-    int ch, i, width, height, sidebar, x, y;
+    int ch, i, width, height, x, y;
     gboolean placed = FALSE;
 
     progname = strrchr(argv[0], '/');
@@ -3048,7 +3398,6 @@ main(int argc, char *argv[])
         load_ups_conf(kf, i);
     width = 1100;
     height = 650;
-    sidebar = 0;
     if (kf != NULL) {
         if ((ch = g_key_file_get_integer(kf, "nutgraph", "width",
             NULL)) >= 300)
@@ -3056,8 +3405,6 @@ main(int argc, char *argv[])
         if ((ch = g_key_file_get_integer(kf, "nutgraph", "height",
             NULL)) >= 200)
             height = ch;
-        sidebar = g_key_file_get_integer(kf, "nutgraph", "sidebar",
-                                         NULL);
         if (g_key_file_has_key(kf, "nutgraph", "x", NULL) &&
             g_key_file_has_key(kf, "nutgraph", "y", NULL)) {
             x = g_key_file_get_integer(kf, "nutgraph", "x", NULL);
@@ -3082,7 +3429,12 @@ main(int argc, char *argv[])
     gtk_container_add(GTK_CONTAINER(win), paned);
 
     side = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    sidebox = side;
+    /* 8 pixels around it; 10 on the right, where the controls' own edges and
+     * shadows end a little short of the divider and would look closer to it
+     */
     gtk_container_set_border_width(GTK_CONTAINER(side), 8);
+    gtk_widget_set_margin_end(side, 2);
     gtk_paned_pack1(GTK_PANED(paned), side, FALSE, FALSE);
 
     grid = gtk_grid_new();
@@ -3137,7 +3489,8 @@ main(int argc, char *argv[])
     scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
                                    GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_widget_set_size_request(scroll, 250, -1);
+    gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(scroll),
+                                                    TRUE);
     list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     gtk_container_add(GTK_CONTAINER(scroll), list);
     gtk_box_pack_start(GTK_BOX(side), scroll, TRUE, TRUE, 0);
@@ -3145,21 +3498,36 @@ main(int argc, char *argv[])
      * its name and last reading on top, its categories under it.
      */
     for (i = 0; i < nups; i++) {
-        GtkWidget *exp;
+        GtkWidget *exp, *sect;
+        char *name;
 
-        upss[i].status = gtk_label_new(NULL);
-        gtk_label_set_xalign(GTK_LABEL(upss[i].status), 0);
-        gtk_label_set_markup(GTK_LABEL(upss[i].status), upss[i].label);
+        /* The arrow takes only the name (GTK centers it on its label), so
+         * the readings are a label of their own under it, lined up with the
+         * name, and the categories come after them, shown while open.
+         */
+        sect = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_widget_set_margin_top(sect, i > 0 ? 10 : 0);
+        upss[i].head = gtk_label_new(NULL);
+        gtk_label_set_xalign(GTK_LABEL(upss[i].head), 0);
+        name = head_markup(&upss[i]);
+        gtk_label_set_markup(GTK_LABEL(upss[i].head), name);
+        g_free(name);
         upss[i].exp = exp = gtk_expander_new(NULL);
-        gtk_expander_set_label_widget(GTK_EXPANDER(exp), upss[i].status);
+        gtk_expander_set_label_widget(GTK_EXPANDER(exp), upss[i].head);
         gtk_expander_set_expanded(GTK_EXPANDER(exp), upss[i].open);
         g_signal_connect(exp, "notify::expanded", G_CALLBACK(expanded),
                          NULL);
-        gtk_widget_set_margin_top(exp, i > 0 ? 10 : 0);
+        g_signal_connect(upss[i].head, "size-allocate", G_CALLBACK(line_up),
+                         GINT_TO_POINTER(i));
+        gtk_box_pack_start(GTK_BOX(sect), exp, FALSE, FALSE, 0);
+        upss[i].status = gtk_label_new(NULL);
+        gtk_label_set_xalign(GTK_LABEL(upss[i].status), 0);
+        gtk_widget_set_no_show_all(upss[i].status, TRUE);
+        gtk_box_pack_start(GTK_BOX(sect), upss[i].status, FALSE, FALSE, 0);
         upss[i].box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
         gtk_widget_set_margin_start(upss[i].box, 12);
-        gtk_container_add(GTK_CONTAINER(exp), upss[i].box);
-        gtk_box_pack_start(GTK_BOX(list), exp, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(sect), upss[i].box, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(list), sect, FALSE, FALSE, 0);
     }
 
     area = gtk_drawing_area_new();
@@ -3172,9 +3540,9 @@ main(int argc, char *argv[])
     g_signal_connect(area, "scroll-event", G_CALLBACK(wheel), NULL);
     gtk_paned_pack2(GTK_PANED(paned), area, TRUE, FALSE);
 
-    if (sidebar > 0)
-        gtk_paned_set_position(GTK_PANED(paned), sidebar);
     gtk_widget_show_all(win);
+    show_open();                    /* the folded UPSes' categories hidden */
+    g_idle_add(fit_sidebar, GINT_TO_POINTER(TRUE));
 
     /* The colors for the theme, now that the window has its style, and again
      * whenever the theme changes.  Not looked up while drawing: asking GTK's
@@ -3184,10 +3552,12 @@ main(int argc, char *argv[])
     pal = colorset();
     g_signal_connect(mainwin, "style-updated", G_CALLBACK(theme_changed), NULL);
     g_timeout_add_seconds(1, tick, NULL);
+    g_timeout_add_seconds(600, energy_save_all, NULL);
 
     /* The history of last time, from the files, before the first reading */
     for (i = 0; i < nups; i++) {
         load_history(i);
+        energy_load(i);
         default_ticks(i);
     }
 

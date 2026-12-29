@@ -47,8 +47,8 @@ the two.
 Where more readings fall in one pixel column than it can show, they make one
 stroke from the lowest to the highest in any style.
 .Pp
-The sidebar lists each UPS with the time of its last reading, and its
-variables in sections by category
+The sidebar lists each UPS, with where it is if known, the time of its last
+reading, and its variables in sections by category
 .Pq battery , input , output , ups ... .
 A UPS and its sections open and close with a click; tick a variable to graph
 it.
@@ -212,8 +212,12 @@ else ups.realpower, its output, times
 for the UPS's own losses, which a power meter at the UPS's plug against
 ups.realpower gives; an
 .Li overhead
-in a UPS's own section overrides it for that UPS; else its load times ups.realpower.nominal, marked as an
-estimate.
+in a UPS's own section overrides it for that UPS; else its load times
+ups.realpower.nominal, marked as an estimate.
+.Li location
+in a UPS's section says where it is, shown after its name in the sidebar;
+without it, the UPS's device.location if its NUT host has one
+.Pq Li override.device.location No in Xr ups.conf 5 .
 .Nm
 saves them a second after each change and when its window closes, and
 restores them at the next start.
@@ -246,6 +250,24 @@ the device answering under the UPS's name
 .Pq maker, model and serial number ,
 at the top of each file and whenever it changes.
 Files older than the history kept are deleted.
+.It Pa ~/.local/share/nutgraph/ Ns Ar ups Ns Pa /energy.csv
+The UPS's energy per day, kept for good: a line of the date, the Wh
+.Pq before the overhead ,
+the seconds of readings that day, and where the power came from
+.Pf ( Li i
+for input.realpower,
+.Li r
+for ups.realpower,
+.Li l
+for its load times its nominal power).
+The sidebar shows the last 30 days under each UPS: their energy with the
+overhead, its cost with
+.Li cost
+set, and in parentheses how much of the 30 days the readings cover; gaps
+are not counted.
+Written every ten minutes and when
+.Nm
+ends.
 .El
 .Sh EXAMPLES
 Graph the local UPS
