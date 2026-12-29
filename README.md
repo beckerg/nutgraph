@@ -12,6 +12,7 @@ nutgraph graphs the readings of one or more UPSes live, in a window: watts, volt
 - A history file per UPS and day (CSV, in `~/.local/share/nutgraph/`), read back in at start: the graphs go on across restarts, and an outage keeps the time it began. The files also open in a spreadsheet or gnuplot.
 - A sidebar with each UPS and its variables in sections by category (battery, input, output, ups...), each opened with a click; tick a variable to graph it. Every reading fetches all of a UPS's numeric variables, so a variable ticked later shows its history from the start.
 - The legend shows the latest values, or the values under the pointer.
+- One nutgraph per desktop session: starting it again, from the menu say, brings the running window to the front.
 - Dark graphs with a dark GTK theme, or set with `theme=dark` (or `light`) in the config.
 - Styles: lines from reading to reading (with a dot on each reading once they are far enough apart), steps that hold each reading until the next, or dots alone, nothing claimed between readings; Auto, the default, shows dots while the readings are a pixel or more apart and steps once they crowd closer.
 - The UPSes, the variables ticked, the open sections, the interval, the history kept, the time window, the style and the window's size and position are saved in `~/.config/nutgraph/nutgraph.conf` and come back at the next start.

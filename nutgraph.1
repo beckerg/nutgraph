@@ -72,7 +72,8 @@ The sidebar shows each UPS's interval, or that it is learning and for how
 much longer.
 A new device under a UPS's name, or the interval set to
 .Cm auto
-again, starts the learning over.
+again more than a minute after leaving it, starts the learning over; back
+within the minute, what was learned stays.
 The readings are kept for a day, or as many days as
 .Fl k
 says, in memory and in a history file per UPS and day, which
@@ -86,7 +87,7 @@ is down or its driver lost the UPS, turns red in the sidebar and over its
 graph, with
 .Dq not answering since
 the time of its last good reading, and the date too from the next day on
-.Pq over the graph, centered and slowly blinking ;
+.Pq over the graph, centered, flashing light every five seconds ;
 not
 .Dq down ,
 since the UPS itself may be fine;
@@ -165,6 +166,11 @@ given,
 graphs the UPSes it graphed last time, or, the first time, every UPS that
 .Xr upsd 8
 on localhost knows.
+.Pp
+Only one
+.Nm
+runs per desktop session: starting another brings the running one's window
+to the front, and its arguments are ignored.
 .Sh FILES
 .Bl -tag -width "~/.config/nutgraph/nutgraph.conf"
 .It Pa ~/.config/nutgraph/nutgraph.conf

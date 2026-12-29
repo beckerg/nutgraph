@@ -100,6 +100,7 @@
 #define AUTO_DOWN       10              /* auto: the same for a UPS down, not learned yet */
 #define LEARN_SECS      600             /* auto: seconds of fast readings to learn from */
 #define LEARN_GAPS      5               /* auto: a variable's gaps to learn from, at least */
+#define AUTO_GRACE      60              /* auto: seconds away from it that keep what was learned */
 
 enum group {
     G_POWER, G_PERCENT, G_VOLT, G_AMP, G_HZ, G_TEMP, G_TIME, G_OTHER, NGROUPS
@@ -247,7 +248,7 @@ static const struct colors dark = {
 #define NCOLORS (sizeof(light.lines) / sizeof(light.lines[0]))
 
 static char        *theme;                  /* "auto", "light" or "dark" */
-static const struct colors *pal = &light;  /* the set in use, while drawing */
+static const struct colors *pal = &light;  /* the set in use (set on a theme change) */
 
 /* How a series is drawn, by its name in the config and its label */
 #define STYLE_AUTO      0               /* dots while readings are apart, then steps */
@@ -259,8 +260,8 @@ static const char  *styles[] = { "auto", "lines", "steps", "dots" };
 static const char  *style_labels[] = { "Auto", "Lines", "Steps", "Dots" };
 static int          style = STYLE_AUTO;
 
-static const int    windows[] = { 5, 10, 30, 60, 180, 360, 720, 1440, 2880, 4320,
-                              10080 };
+static const int    windows[] = { 5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480,
+                              720, 1440, 2880, 4320, 7200, 10080 };
 #define NWINDOWS        (sizeof(windows) / sizeof(windows[0]))
 
 static void log_mark(struct ups *u, gint64 t, const char *what, const char *err);
@@ -270,14 +271,14 @@ usage(void)
 {
     printf("usage: %s [options] [ups[@host[:port]] ...]\n", progname);
     printf("usage: %s -h\n", progname);
-    printf("-h          print this help list\n");
-    printf("-i secs     seconds between readings, or auto (default: auto)\n");
-    printf("-k days     days of history kept, 1 to %d (default: %d)\n", KEEPMAX, keep);
-    printf("-v vars     variables ticked at start (default: ups.realpower,ups.power)\n");
-    printf("-w mins     minutes of history shown (default: %d)\n", window);
+    printf("-h       print this help list\n");
+    printf("-i secs  seconds between readings, or auto (default: auto)\n");
+    printf("-k days  days of history kept, 1 to %d (default: %d)\n", KEEPMAX, keep);
+    printf("-v vars  variables ticked at start (default: ups.realpower,ups.power)\n");
+    printf("-w mins  minutes of history shown (default: %d)\n", window);
     printf("\n");
-    printf("ups         a UPS name as upsd knows it, optionally @host and :port\n");
-    printf("            (default: the UPSes of last time, or all on localhost)\n");
+    printf("ups  a UPS name as upsd knows it, optionally @host and :port\n");
+    printf("     (default: the UPSes of last time, or all on localhost)\n");
 }
 
 /* The unit a variable is drawn in, from its name: NUT has no unit field.
@@ -856,6 +857,17 @@ colorset(void)
         &dark : &light;
 }
 
+/* The theme changed: take the colors that suit it, and redraw.
+ */
+static void
+theme_changed(GtkWidget *w, gpointer data)
+{
+    (void)w;
+    (void)data;
+    pal = colorset();
+    gtk_widget_queue_draw(area);
+}
+
 /* A color of the set, and one with its alpha */
 static void
 rgb(cairo_t *cr, const double *c)
@@ -906,9 +918,9 @@ find_series(int ups, const char *var)
 
     text = g_strdup_printf(
         "<span foreground=\"#%02x%02x%02x\">\342\226\240</span> %s",
-        (int)(colorset()->lines[s->color][0] * 255),
-        (int)(colorset()->lines[s->color][1] * 255),
-        (int)(colorset()->lines[s->color][2] * 255),
+        (int)(pal->lines[s->color][0] * 255),
+        (int)(pal->lines[s->color][1] * 255),
+        (int)(pal->lines[s->color][2] * 255),
         (dot = strchr(var, '.')) != NULL ? dot + 1 : var);
     s->check = gtk_check_button_new();
     label = gtk_label_new(NULL);
@@ -1290,7 +1302,7 @@ load_history(int ups)
     struct ups *u = &upss[ups];
     char *dir, *path, day[16], **f, *line = NULL;
     char *saved;
-    GPtrArray *hdr;
+    GPtrArray *hdr;                 /* the series of the header's variables */
     gint64 now, t0, t, last = 0;
     size_t cap = 0;
     struct tm tm;
@@ -1302,7 +1314,7 @@ load_history(int ups)
     now = g_get_real_time() / G_USEC_PER_SEC;
     t0 = now - history;
     dir = log_dir(u);
-    hdr = g_ptr_array_new_with_free_func(g_free);
+    hdr = g_ptr_array_new();
 
     /* The device saved in the config is the last one seen; the history
      * starts from nothing, so its own DEVICE lines don't count as changes
@@ -1333,7 +1345,7 @@ load_history(int ups)
             if (strcmp(f[0], "time") == 0) {
                 g_ptr_array_set_size(hdr, 0);
                 for (i = 1; f[i] != NULL; i++)
-                    g_ptr_array_add(hdr, g_strdup(f[i]));
+                    g_ptr_array_add(hdr, find_series(ups, f[i]));
                 g_strfreev(f);
                 continue;
             }
@@ -1396,7 +1408,7 @@ load_history(int ups)
 
             for (i = 1; f[i] != NULL && i - 1 < hdr->len; i++)
                 if (*f[i] != '\0')
-                    append(find_series(ups, g_ptr_array_index(hdr, i - 1)), t,
+                    append(g_ptr_array_index(hdr, i - 1), t,
                            g_ascii_strtod(f[i], NULL));
             span_end(u, t);
             u->last_ok = t;
@@ -1438,8 +1450,8 @@ cmp_gint64(gconstpointer a, gconstpointer b)
  * power at a refresh, the load one reading later, which across variables
  * would look like a change every reading.  With no variable changing often
  * enough, it learns on until one has.  The interval learned is kept in the
- * config; a new device under the UPS's name, or Interval set to auto again,
- * starts over.
+ * config; a new device under the UPS's name, or Interval set to auto again
+ * more than AUTO_GRACE seconds after leaving it, starts over.
  */
 static void
 pace(int ups, gint64 t, gboolean ok)
@@ -1580,7 +1592,7 @@ store(gpointer data)
     localtime_r(&t, &tm);
     strftime(when, sizeof(when), "%T", &tm);
     if (r->err != NULL) {
-        const double *red = colorset()->alert;
+        const double *red = pal->alert;
 
         fmt_since(since, sizeof(since), u->down);
         text = g_markup_printf_escaped("<span foreground=\"#%02x%02x%02x\">"
@@ -1738,6 +1750,25 @@ value_at(const struct series *s, gint64 t, double *v)
 
     *v = convert(s, g_array_index(s->v, double, lo));
     return TRUE;
+}
+
+/* The index of the first reading of a series at or after t (its length if
+ * there is none): the readings before the time window are skipped by a
+ * binary search, not walked, since a day of them can be tens of thousands.
+ */
+static guint
+first_at(const struct series *s, gint64 t)
+{
+    guint lo = 0, hi = s->t->len, mid;
+
+    while (lo < hi) {
+        mid = lo + (hi - lo) / 2;
+        if (g_array_index(s->t, gint64, mid) < t)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
 }
 
 static gboolean
@@ -1995,11 +2026,9 @@ plot(cairo_t *cr, const struct frame *f, struct series *s, double py,
      * the left edge), by pixel column
      */
     cols = g_array_new(FALSE, FALSE, sizeof(struct column));
-    for (j = 0; j < s->t->len; j++) {
+    j = first_at(s, f->t0);
+    for (j = j > 0 ? j - 1 : 0; j < s->t->len; j++) {
         t = g_array_index(s->t, gint64, j);
-        if (t < f->t0 && (j + 1 >= s->t->len ||
-            g_array_index(s->t, gint64, j + 1) < f->t0))
-            continue;
         c = cols->len > 0 ?
             &g_array_index(cols, struct column, cols->len - 1) : NULL;
         if (isnan(g_array_index(s->v, double, j))) {
@@ -2117,9 +2146,7 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
         s = g_ptr_array_index(series, i);
         if (s->ups != ups || s->group != g || !shown(s))
             continue;
-        for (j = 0; j < s->t->len; j++) {
-            if (g_array_index(s->t, gint64, j) < f->t0)
-                continue;
+        for (j = first_at(s, f->t0); j < s->t->len; j++) {
             if (isnan(g_array_index(s->v, double, j)))
                 continue;
             v = convert(s, g_array_index(s->v, double, j));
@@ -2280,7 +2307,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
     struct frame f;
     gboolean has[MAXUPS][NGROUPS];
     gboolean empty[MAXUPS];
-    double width, height, top, bottom, ph, py, x, tstep, tick, gtop;
+    double width, height, top, bottom, ph, py, x, tstep, tick, gtop, off;
     int npanels, ntitles, u, g;
     char tbuf[16];
     cairo_text_extents_t te;
@@ -2292,7 +2319,6 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
     (void)data;
     width = gtk_widget_get_allocated_width(w);
     height = gtk_widget_get_allocated_height(w);
-    pal = colorset();               /* the theme may have changed */
     rgb(cr, pal->bg);
     cairo_paint(cr);
     cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
@@ -2376,9 +2402,8 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
         }
 
         /* A UPS that doesn't answer: "not answering since ..." centered over
-         * its graph, or after the model if that leaves no room, fading in and
-         * out every second.  The window is redrawn every second anyway (the
-         * time axis moves), so the blink costs nothing extra.
+         * its graph, or after the model if that leaves no room, in bold red
+         * that turns light for one second in every five.
          */
         if (upss[u].down != 0) {
             char since[32], msg[64];
@@ -2394,7 +2419,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             mx = (f.left + f.right - te.x_advance) / 2;
             if (mx < endx + 24)
                 mx = endx + 24;
-            alpha = f.now % 2 == 0 ? 1.0 : 0.35;
+            alpha = f.now % 5 == 1 ? 0.35 : 1.0;
             cairo_set_source_rgba(cr, pal->alert[0], pal->alert[1], pal->alert[2],
                                   alpha);
             cairo_move_to(cr, mx, py + 16);
@@ -2438,7 +2463,10 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
         draw_span_info(cr, &f, u, gtop, py);
     }
 
-    /* Time axis */
+    /* Time axis: about six labels, on round local times (whole hours, local
+     * midnight for days); over more than a day, a label at midnight is the
+     * date instead of 00:00
+     */
     tstep = nice_step((double)(f.now - f.t0), 6);
     if (tstep < 60)
         tstep = tstep <= 10 ? 10 : tstep <= 30 ? 30 : 60;
@@ -2446,13 +2474,21 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
         tstep = tstep <= 120 ? 120 : tstep <= 300 ? 300 :
             tstep <= 600 ? 600 : tstep <= 900 ? 900 : 1800;
     else
-        tstep = tstep <= 3600 ? 3600 : tstep <= 7200 ? 7200 : 10800;
+        tstep = tstep <= 3600 ? 3600 : tstep <= 7200 ? 7200 :
+            tstep <= 10800 ? 10800 : tstep <= 21600 ? 21600 :
+            tstep <= 43200 ? 43200 : 86400;
+    tt = (time_t)f.now;
+    localtime_r(&tt, &tm);
+    off = tm.tm_gmtoff;
     rgb(cr, pal->dim);
-    for (tick = ceil((double)f.t0 / tstep) * tstep; tick <= f.now;
+    for (tick = ceil((f.t0 + off) / tstep) * tstep - off; tick <= f.now;
         tick += tstep) {
         tt = (time_t)tick;
         localtime_r(&tt, &tm);
-        strftime(tbuf, sizeof(tbuf), tstep < 60 ? "%T" : "%H:%M", &tm);
+        if (f.now - f.t0 > 86400 && tm.tm_hour == 0 && tm.tm_min == 0)
+            strftime(tbuf, sizeof(tbuf), "%b %e", &tm);
+        else
+            strftime(tbuf, sizeof(tbuf), tstep < 60 ? "%T" : "%H:%M", &tm);
         x = f.left + (tick - f.t0) / (double)(f.now - f.t0) *
             (f.right - f.left);
         cairo_text_extents(cr, tbuf, &te);
@@ -2535,11 +2571,29 @@ leave(GtkWidget *w, GdkEventCrossing *ev, gpointer data)
     return FALSE;
 }
 
+/* Every second: redraw once the time axis has moved by a whole pixel column
+ * (at 3 hours over 750 pixels, every 15 s), or, while a UPS isn't answering,
+ * as its "not answering since" turns light and back (seconds 1 and 2 of every
+ * five).  A new reading, the pointer, the controls and a resize ask for a
+ * redraw themselves.
+ */
 static gboolean
 tick(gpointer data)
 {
+    static gint64 last = -1;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC, col;
+    double width = gtk_widget_get_allocated_width(area) - 64 - 16;
+    gboolean blink = FALSE;
+    int u;
+
     (void)data;
-    gtk_widget_queue_draw(area);                /* keep the time axis moving */
+    for (u = 0; u < nups; u++)
+        blink = blink || upss[u].down != 0;
+    col = (gint64)floor(now / ((double)window * 60 / MAX(width, 1)));
+    if (col != last || (blink && (now % 5 == 1 || now % 5 == 2))) {
+        last = col;
+        gtk_widget_queue_draw(area);
+    }
     return G_SOURCE_CONTINUE;
 }
 
@@ -2620,12 +2674,20 @@ side_label(const char *text)
 static void
 interval_changed(GtkSpinButton *b, gpointer data)
 {
-    int v = gtk_spin_button_get_value_as_int(b), u;
+    static gint64 left;             /* when the interval left auto */
+    int v = gtk_spin_button_get_value_as_int(b), was, u;
+    gint64 now = g_get_real_time() / G_USEC_PER_SEC;
 
     (void)data;
+    was = g_atomic_int_get(&interval);
+    if (was == 0 && v != 0)
+        left = now;
 
-    /* Set to auto: each UPS learns its interval afresh */
-    if (v == 0 && g_atomic_int_get(&interval) != 0)
+    /* Set to auto again: each UPS learns its interval afresh, unless auto was
+     * left less than AUTO_GRACE seconds ago (a slip of the mouse wheel, a
+     * quick look at another interval): then the intervals learned stay.
+     */
+    if (v == 0 && was != 0 && now - left > AUTO_GRACE)
         for (u = 0; u < nups; u++) {
             upss[u].learned = 0;
             upss[u].learn_end = 0;
@@ -2712,10 +2774,23 @@ local_upses(void)
         errx(EX_UNAVAILABLE, "upsd on localhost knows no UPS");
 }
 
+/* Another nutgraph was started: bring this one's window to the front.
+ */
+static void
+raise_window(GApplication *app, gpointer data)
+{
+    (void)app;
+    (void)data;
+    if (mainwin != NULL)
+        gtk_window_present(GTK_WINDOW(mainwin));
+}
+
 int
 main(int argc, char *argv[])
 {
     GtkWidget *win, *paned, *side, *scroll, *list, *grid, *spin, *combo;
+    GApplication *app;
+    GError *error = NULL;
     GKeyFile *kf;
     gboolean iflag = FALSE, kflag = FALSE, wflag = FALSE;
     char buf[32], **specs;
@@ -2774,6 +2849,25 @@ main(int argc, char *argv[])
     }
     argc -= optind;
     argv += optind;
+
+    /* One nutgraph per user: a second one asks the first to bring its window
+     * to the front, and exits.  Without a session bus each runs on its own.
+     */
+    app = g_application_new("io.github.beckerg.nutgraph",
+                            G_APPLICATION_DEFAULT_FLAGS);
+    if (!g_application_register(app, NULL, &error)) {
+        warnx("%s; running anyway", error->message);
+        g_clear_error(&error);
+    } else if (g_application_get_is_remote(app)) {
+        g_application_activate(app);
+        g_dbus_connection_flush_sync(g_application_get_dbus_connection(app),
+                                     NULL, NULL);
+        if (argc > 0 || iflag || kflag || wflag || vflag)
+            warnx("already running: its window comes to the front, and the "
+                  "arguments are ignored");
+        return 0;
+    }
+    g_signal_connect(app, "activate", G_CALLBACK(raise_window), NULL);
 
     gtk_init(&argc, &argv);
     series = g_ptr_array_new();
@@ -2935,6 +3029,14 @@ main(int argc, char *argv[])
     if (sidebar > 0)
         gtk_paned_set_position(GTK_PANED(paned), sidebar);
     gtk_widget_show_all(win);
+
+    /* The colors for the theme, now that the window has its style, and again
+     * whenever the theme changes.  Not looked up while drawing: asking GTK's
+     * style for a color then marks the window to be drawn again, and it was
+     * redrawn sixty times a second.
+     */
+    pal = colorset();
+    g_signal_connect(mainwin, "style-updated", G_CALLBACK(theme_changed), NULL);
     g_timeout_add_seconds(1, tick, NULL);
 
     /* The history of last time, from the files, before the first reading */
