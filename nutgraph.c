@@ -132,6 +132,7 @@ struct ups {
     gint64              learn_end;  /* auto: learning until then, 0 if not */
     int                 pollint;    /* its driver.parameter.pollinterval, or 0 */
     int                 pollfreq;   /* its driver.parameter.pollfreq, or 0 */
+    double              overhead;   /* its own overhead, or 0 for the global one */
     GArray             *spans;      /* outages, newest last (struct span) */
     gint64              started;    /* when nutgraph started reading it */
     FILE               *log;        /* today's history file, or NULL */
@@ -190,6 +191,9 @@ static int          window = 60;            /* minutes */
 static GHashTable  *colors;                 /* variable -> color + 1 */
 static double       hover_x = -1;
 static int          bandpct = 85;      /* outage bands: % of a panel's height */
+static double       cost;              /* price of a kWh, 0 for no costs shown */
+static double       overhead = 1.0;    /* the wall's power over the UPS's output */
+static char        *currency;          /* shown before a cost ("$") */
 static GtkWidget   *area;
 static GtkWidget   *mainwin, *mainpaned, *rangebox;
 static gboolean     vflag;                  /* -v given: it beats saved ticks */
@@ -558,7 +562,7 @@ save_conf(void)
     struct series *s;
     gpointer cat, box;
     GError *error = NULL;
-    char *dir, *group;
+    char *dir, *group, num[32];
     gint width, height, x, y;
     guint i;
     int u;
@@ -572,6 +576,12 @@ save_conf(void)
     g_key_file_set_string(kf, "nutgraph", "theme",
                           theme != NULL ? theme : "auto");
     g_key_file_set_integer(kf, "nutgraph", "bands", bandpct);
+    g_ascii_formatd(num, sizeof(num), "%g", cost); /* not 1.0800000000000001 */
+    g_key_file_set_string(kf, "nutgraph", "cost", num);
+    g_ascii_formatd(num, sizeof(num), "%g", overhead);
+    g_key_file_set_string(kf, "nutgraph", "overhead", num);
+    g_key_file_set_string(kf, "nutgraph", "currency",
+                          currency != NULL ? currency : "$");
     gtk_window_get_size(GTK_WINDOW(mainwin), &width, &height);
     g_key_file_set_integer(kf, "nutgraph", "width", width);
     g_key_file_set_integer(kf, "nutgraph", "height", height);
@@ -595,6 +605,10 @@ save_conf(void)
             g_key_file_set_string(kf, group, "device", upss[u].ident);
         if (upss[u].learned > 0)
             g_key_file_set_integer(kf, group, "interval", upss[u].learned);
+        if (upss[u].overhead > 0) {
+            g_ascii_formatd(num, sizeof(num), "%g", upss[u].overhead);
+            g_key_file_set_string(kf, group, "overhead", num);
+        }
         if (upss[u].sections == NULL) {
             /* No reading yet: keep what was saved
              */
@@ -733,6 +747,7 @@ load_conf(gboolean iflag, gboolean kflag, gboolean wflag)
 {
     GKeyFile *kf;
     char *str;
+    double d;
     int v;
 
     conf_path = g_build_filename(g_get_user_config_dir(), "nutgraph",
@@ -766,6 +781,13 @@ load_conf(gboolean iflag, gboolean kflag, gboolean wflag)
     if ((v = g_key_file_get_integer(kf, "nutgraph", "bands", NULL)) >= 10 &&
         v <= 100)
         bandpct = v;
+    if ((d = g_key_file_get_double(kf, "nutgraph", "cost", NULL)) > 0)
+        cost = d;
+    if ((d = g_key_file_get_double(kf, "nutgraph", "overhead", NULL)) >= 1 &&
+        d <= 2)
+        overhead = d;
+    if ((str = g_key_file_get_string(kf, "nutgraph", "currency", NULL)) != NULL)
+        currency = str;
     return kf;
 }
 
@@ -774,6 +796,7 @@ load_ups_conf(GKeyFile *kf, int u)
 {
     char *group;
     int v;
+    double d;
 
     if (kf == NULL)
         return;
@@ -787,6 +810,9 @@ load_ups_conf(GKeyFile *kf, int u)
     v = g_key_file_get_integer(kf, group, "interval", NULL);
     if (v >= 1 && v <= 3600)
         upss[u].learned = v;        /* learned in auto */
+    d = g_key_file_get_double(kf, group, "overhead", NULL);
+    if (d >= 1 && d <= 2)
+        upss[u].overhead = d;       /* its own, measured */
     g_free(group);
 }
 
@@ -1801,6 +1827,118 @@ struct frame {
     gint64  t0, now, hover_t;
 };
 
+/* A series of a UPS by its variable's name, or NULL if it has none.
+ */
+static struct series *
+series_of(int ups, const char *var)
+{
+    struct series *s;
+    guint i;
+
+    for (i = 0; i < series->len; i++) {
+        s = g_ptr_array_index(series, i);
+        if (s->ups == ups && strcmp(s->var, var) == 0)
+            return s;
+    }
+    return NULL;
+}
+
+/* A UPS's average power over the time window, in W at the wall, and its
+ * uncertainty.  From input.realpower if the UPS reports it (the wall itself),
+ * else ups.realpower (its output) times the overhead for the UPS's own
+ * losses (its own, or else the global one), else its load times
+ * ups.realpower.nominal, an estimate (*est).  The average is weighted by
+ * time, between readings next to each other; gaps (the UPS not answering,
+ * nutgraph not running) are left out.  The uncertainty is the standard error
+ * of the readings: readings at times that have nothing to do with the load
+ * average out the moments between them.
+ */
+static gboolean
+power(int ups, const struct frame *f, double *avg, double *err, gboolean *est)
+{
+    struct series *s, *nom = NULL;
+    double scale, v, w, prev = NAN, e = 0, cover = 0;
+    double sum = 0, sumsq = 0;
+    gint64 t, tprev = 0;
+    guint j;
+    int n = 0;
+
+    scale = upss[ups].overhead > 0 ? upss[ups].overhead : overhead;
+    *est = FALSE;
+    if ((s = series_of(ups, "input.realpower")) != NULL) {
+        scale = 1;
+    } else if ((s = series_of(ups, "ups.realpower")) == NULL) {
+        s = series_of(ups, "ups.load");
+        nom = series_of(ups, "ups.realpower.nominal");
+        if (s == NULL || nom == NULL || nom->v->len == 0 ||
+            isnan(g_array_index(nom->v, double, nom->v->len - 1)))
+            return FALSE;
+        scale *= g_array_index(nom->v, double, nom->v->len - 1) / 100;
+        *est = TRUE;
+    }
+
+    for (j = first_at(s, f->t0); j < s->t->len; j++) {
+        t = g_array_index(s->t, gint64, j);
+        v = g_array_index(s->v, double, j);
+        if (isnan(v)) {
+            prev = NAN;
+            continue;
+        }
+        w = v * scale;
+        if (!isnan(prev)) {
+            e += (prev + w) / 2 * (double)(t - tprev);
+            cover += (double)(t - tprev);
+        }
+        sum += w;
+        sumsq += w * w;
+        n++;
+        prev = w;
+        tprev = t;
+    }
+    if (n == 0)
+        return FALSE;
+
+    *avg = cover > 0 ? e / cover : sum / n;
+    *err = n > 1 ? sqrt(fmax(sumsq / n - (sum / n) * (sum / n), 0) / (n - 1)) :
+        0;
+    return TRUE;
+}
+
+/* A UPS's average power over the time window, and what it comes to per day,
+ * and per day and month at cost per kWh: right-aligned in its title, if
+ * there is room after what is already there (endx).
+ */
+static void
+draw_power(cairo_t *cr, const struct frame *f, int ups, double y, double endx)
+{
+    cairo_text_extents_t te;
+    char buf[160], money[64] = "";
+    const char *cur = currency != NULL ? currency : "$";
+    double avg, err, kwh;
+    gboolean est;
+
+    if (!power(ups, f, &avg, &err, &est))
+        return;
+    kwh = avg * 24 / 1000;
+    if (cost > 0)
+        snprintf(money, sizeof(money),
+                 "  \302\267  %s%.2f/day  \302\267  %s%.2f/month", cur,
+                 kwh * cost, cur, kwh * cost * 30.4);
+    snprintf(buf, sizeof(buf),
+             "%savg %.0f W \302\261 %.0f  \302\267  %.1f kWh/day%s",
+             est ? "\342\211\210 " : "", avg, fmax(err, 1), kwh, money);
+
+    cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 11);
+    cairo_text_extents(cr, buf, &te);
+    if (f->right - te.x_advance < endx + 24)
+        return;                     /* no room: leave it out */
+    rgb(cr, pal->dim);
+    cairo_move_to(cr, f->right - te.x_advance, y);
+    cairo_show_text(cr, buf);
+}
+
 /* A UPS's outages as bands across a panel, behind its lines: light red where
  * the UPS didn't answer (a fact: nutgraph was looking), hatched grey where
  * nutgraph wasn't running (unknown: nobody was).  They fill bandpct
@@ -2424,6 +2562,14 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
                                   alpha);
             cairo_move_to(cr, mx, py + 16);
             cairo_show_text(cr, msg);
+        }
+
+        /* Its average power and what it costs, at the right */
+        {
+            double endx, endy;
+
+            cairo_get_current_point(cr, &endx, &endy);
+            draw_power(cr, &f, u, py + 16, endx);
         }
         cairo_select_font_face(cr, "DejaVu Sans",
                                CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);

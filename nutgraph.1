@@ -178,7 +178,7 @@ The UPSes, the variables ticked, the sections open, the interval, the
 history kept, the time window, the style, the window's size and position (the
 position only if it is still on a monitor), and the device each UPS was
 last seen to be and the interval it learned.
-Two settings are only there:
+Some settings are only there:
 .Li bands ,
 how much of a graph's height its outage bands fill, centered, in percent
 .Pq 10 to 100, default 85 ;
@@ -197,6 +197,23 @@ or
 .Cm dark
 sets them, and asks GTK for the theme's dark variant or not for the rest of
 the window.
+With
+.Li cost ,
+the price of a kWh, each graph's title shows the UPS's average power over
+the time window, with its standard error, and what it comes to per day and
+month, after
+.Li currency
+.Pq default Li \(Do ;
+without it, the average power and kWh a day.
+The power is input.realpower if the UPS reports it, the power at the wall;
+else ups.realpower, its output, times
+.Li overhead
+.Pq 1 to 2, default 1
+for the UPS's own losses, which a power meter at the UPS's plug against
+ups.realpower gives; an
+.Li overhead
+in a UPS's own section overrides it for that UPS; else its load times ups.realpower.nominal, marked as an
+estimate.
 .Nm
 saves them a second after each change and when its window closes, and
 restores them at the next start.
