@@ -121,6 +121,8 @@ struct ups {
     char              **ticked;     /* saved: variables ticked */
     char              **opened;     /* saved: categories open */
     gboolean            open;       /* saved: the UPS unfolded */
+    gboolean            folded;     /* its graph hidden, its title line left */
+    double              hit[4];     /* its title's switch and name: x0 y0 x1 y1 */
     GtkWidget          *exp;        /* its section in the sidebar */
     GSocketClient      *client;     /* worker thread only */
     GSocketConnection  *conn;
@@ -646,6 +648,8 @@ save_conf(void)
         group = g_strdup_printf("ups %s", upss[u].spec);
         g_key_file_set_boolean(kf, group, "open",
                                gtk_expander_get_expanded(GTK_EXPANDER(upss[u].exp)));
+        if (upss[u].folded)
+            g_key_file_set_boolean(kf, group, "folded", TRUE);
         if (upss[u].ident != NULL)
             g_key_file_set_string(kf, group, "device", upss[u].ident);
         if (upss[u].learned > 0)
@@ -924,6 +928,7 @@ load_ups_conf(GKeyFile *kf, int u)
     upss[u].opened = g_key_file_get_string_list(kf, group, "opened", NULL,
                                                 NULL);
     upss[u].open = g_key_file_get_boolean(kf, group, "open", NULL);
+    upss[u].folded = g_key_file_get_boolean(kf, group, "folded", NULL);
     upss[u].ident = g_key_file_get_string(kf, group, "device", NULL);
     v = g_key_file_get_integer(kf, group, "interval", NULL);
     if (v >= 1 && v <= 3600)
@@ -2573,50 +2578,138 @@ power(int ups, const struct frame *f, double *avg, double *err, gboolean *est)
     return TRUE;
 }
 
-/* "avg 119 W ± 2 · 2.8 kWh/day · $0.46/day · $13.85/month", "≈ " first for an
- * estimate.
+/* The switch before a UPS's name in the graphs: a small triangle at x, y,
+ * pointing right while its graph is folded away, down while it shows.
  */
 static void
-power_fmt(char *buf, size_t len, double avg, double err, gboolean est)
+fold_switch(cairo_t *cr, double x, double y, gboolean folded)
 {
-    char money[64] = "";
+    cairo_new_path(cr);
+    if (folded) {
+        cairo_move_to(cr, x - 2.5, y - 4.5);
+        cairo_line_to(cr, x + 2.5, y);
+        cairo_line_to(cr, x - 2.5, y + 4.5);
+    } else {
+        cairo_move_to(cr, x - 4.5, y - 2.5);
+        cairo_line_to(cr, x + 4.5, y - 2.5);
+        cairo_line_to(cr, x, y + 2.5);
+    }
+    cairo_close_path(cr);
+    cairo_fill(cr);
+}
+
+/* A power line's figures, each in a column of its own, so that they line up
+ * from one UPS to the next: the average with its error ("≈ " first for an
+ * estimate), kWh a day, and with cost what that comes to a day and a month.
+ */
+struct pline {
+    gboolean    ok;
+    int         n;              /* columns: 2, or 4 with cost */
+    char        col[4][48];
+};
+
+static struct pline plines[MAXUPS + 1];     /* each UPS's, then the total */
+static double       colw[4], colsep;        /* the columns' widths, " · " */
+
+static void
+power_cols(struct pline *pl, double avg, double err, gboolean est)
+{
     const char *cur = currency != NULL ? currency : "$";
     double kwh = avg * 24 / 1000;
 
-    if (cost > 0)
-        snprintf(money, sizeof(money),
-                 "  \302\267  %s%.2f/day  \302\267  %s%.2f/month", cur,
-                 kwh * cost, cur, kwh * cost * 30.4);
-    snprintf(buf, len, "%savg %.0f W \302\261 %.0f  \302\267  %.1f kWh/day%s",
-             est ? "\342\211\210 " : "", avg, fmax(err, 1), kwh, money);
+    pl->ok = TRUE;
+    snprintf(pl->col[0], sizeof(pl->col[0]), "%savg %.0f W \302\261 %.0f",
+             est ? "\342\211\210 " : "", avg, fmax(err, 1));
+    snprintf(pl->col[1], sizeof(pl->col[1]), "%.1f kWh/day", kwh);
+    pl->n = 2;
+    if (cost > 0) {
+        snprintf(pl->col[2], sizeof(pl->col[2]), "%s%.2f/day", cur,
+                 kwh * cost);
+        snprintf(pl->col[3], sizeof(pl->col[3]), "%s%.2f/month", cur,
+                 kwh * cost * 30.4);
+        pl->n = 4;
+    }
 }
 
-/* A UPS's average power over the time window, and what it comes to per day,
- * and per day and month at cost per kWh: right-aligned in its title, if
- * there is room after what is already there (endx).
+/* Every UPS's power line for this frame, and the total's (plines[MAXUPS]) if
+ * two or more have one, and the columns' widths over all of them: the
+ * total's in bold.  How many UPSes have one.
  */
-static void
-draw_power(cairo_t *cr, const struct frame *f, int ups, double y, double endx)
+static int
+power_layout(cairo_t *cr, const struct frame *f)
 {
     cairo_text_extents_t te;
-    char buf[160];
-    double avg, err;
-    gboolean est;
+    double avg, err, sum = 0, sq = 0;
+    gboolean est, anyest = FALSE;
+    int u, i, n = 0;
 
-    if (!power(ups, f, &avg, &err, &est))
-        return;
-    power_fmt(buf, sizeof(buf), avg, err, est);
-
+    memset(colw, 0, sizeof(colw));
+    plines[MAXUPS].ok = FALSE;
     cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
                            CAIRO_FONT_WEIGHT_NORMAL);
     cairo_set_font_size(cr, 11);
-    cairo_text_extents(cr, buf, &te);
-    if (f->right - te.x_advance < endx + 24)
-        return;                     /* no room: leave it out */
-    rgb(cr, pal->dim);
-    cairo_move_to(cr, f->right - te.x_advance, y);
-    cairo_show_text(cr, buf);
+    cairo_text_extents(cr, "  \302\267  ", &te);
+    colsep = te.x_advance;
+    for (u = 0; u < nups; u++) {
+        plines[u].ok = FALSE;
+        if (!power(u, f, &avg, &err, &est))
+            continue;
+        power_cols(&plines[u], avg, err, est);
+        for (i = 0; i < plines[u].n; i++) {
+            cairo_text_extents(cr, plines[u].col[i], &te);
+            colw[i] = fmax(colw[i], te.x_advance);
+        }
+        sum += avg;
+        sq += err * err;
+        anyest = anyest || est;
+        n++;
+    }
+    if (n >= 2) {
+        power_cols(&plines[MAXUPS], sum, sqrt(sq), anyest);
+        cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                               CAIRO_FONT_WEIGHT_BOLD);
+        for (i = 0; i < plines[MAXUPS].n; i++) {
+            cairo_text_extents(cr, plines[MAXUPS].col[i], &te);
+            colw[i] = fmax(colw[i], te.x_advance);
+        }
+        cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                               CAIRO_FONT_WEIGHT_NORMAL);
+    }
+    return n;
 }
+
+/* Draw a power line at y in the current font and color, each figure at the
+ * right of its column, the last column at the right edge; left out if it
+ * would run into what is already on the line (up to endx).
+ */
+static void
+draw_pline(cairo_t *cr, const struct frame *f, const struct pline *pl,
+           double y, double endx)
+{
+    cairo_text_extents_t te;
+    double x;
+    int i;
+
+    if (!pl->ok)
+        return;
+    x = f->right - colsep * (pl->n - 1);
+    for (i = 0; i < pl->n; i++)
+        x -= colw[i];
+    if (x < endx + 24)
+        return;                     /* no room: leave it out */
+    for (i = 0; i < pl->n; i++) {
+        if (i > 0) {
+            cairo_move_to(cr, x, y);
+            cairo_show_text(cr, "  \302\267  ");
+            x += colsep;
+        }
+        cairo_text_extents(cr, pl->col[i], &te);
+        cairo_move_to(cr, x + colw[i] - te.x_advance, y);
+        cairo_show_text(cr, pl->col[i]);
+        x += colw[i];
+    }
+}
+
 
 /* A UPS's outages as bands across a panel, behind its lines: light red where
  * the UPS didn't answer (a fact: nutgraph was looking), hatched grey where
@@ -3150,21 +3243,26 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
     }
     npanels = ntitles = 0;
     for (u = 0; u < nups; u++) {
+        int k = 0;
+
+        upss[u].hit[2] = 0;         /* no title, nothing to click */
         any = FALSE;
         for (g = 0; g < NGROUPS; g++)
             if (has[u][g]) {
-                npanels++;
+                k++;
                 any = TRUE;
             }
         empty[u] = !any && placeholder(u);
         if (empty[u]) {
-            npanels++;              /* one empty panel until it answers */
+            k++;                    /* one empty panel until it answers */
             any = TRUE;
         }
         if (any)
             ntitles++;
+        if (!upss[u].folded)
+            npanels += k;           /* a folded one keeps only its title */
     }
-    if (npanels == 0) {
+    if (ntitles == 0) {
         rgb(cr, pal->dim);
         cairo_move_to(cr, 20, 30);
         cairo_show_text(cr, "Tick a variable on the left to graph it.");
@@ -3179,22 +3277,13 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
 
     /* All the UPSes' power together, in a line of its own above the graphs,
      * once two or more have some: the averages added up, their errors added
-     * as squares, an estimate if any of them is.  In bold, its figures where
-     * each graph has its own.
+     * as squares, an estimate if any of them is.  In bold, its figures in the
+     * columns of each graph's own.
      */
     {
-        double avg, err, sum = 0, sq = 0;
-        gboolean est, anyest = FALSE;
-        char buf[160], what[32];
-        int n = 0;
+        char what[32];
+        int n = power_layout(cr, &f);
 
-        for (u = 0; u < nups; u++)
-            if (power(u, &f, &avg, &err, &est)) {
-                sum += avg;
-                sq += err * err;
-                anyest = anyest || est;
-                n++;
-            }
         if (n >= 2) {
             cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
                                    CAIRO_FONT_WEIGHT_BOLD);
@@ -3206,10 +3295,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
                 cairo_show_text(cr, what);
             }
             cairo_set_font_size(cr, 11);
-            power_fmt(buf, sizeof(buf), sum, sqrt(sq), anyest);
-            cairo_text_extents(cr, buf, &te);
-            cairo_move_to(cr, f.right - te.x_advance, top + 16);
-            cairo_show_text(cr, buf);
+            draw_pline(cr, &f, &plines[MAXUPS], top + 16, f.left);
             cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
                                    CAIRO_FONT_WEIGHT_NORMAL);
             top += 22 + GRAPH_GAP;
@@ -3217,7 +3303,8 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
     }
 
     bottom = height - 28;
-    ph = (bottom - top - ntitles * 22.0 - (ntitles - 1) * GRAPH_GAP) / npanels;
+    ph = npanels == 0 ? 0 :
+        (bottom - top - ntitles * 22.0 - (ntitles - 1) * GRAPH_GAP) / npanels;
     hovering = hover_x >= f.left && hover_x <= f.right;
     f.hover_t = hovering ? f.t0 + (gint64)((hover_x - f.left) /
                                            (f.right - f.left) * (f.now - f.t0)) : f.now;
@@ -3231,6 +3318,12 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             continue;
         if (py > top)
             py += GRAPH_GAP;        /* space between graphs */
+
+        /* The switch that folds its graph away, left of its name; it and
+         * the name take a click
+         */
+        rgb(cr, pal->dim);
+        fold_switch(cr, f.left - 12, py + 11.5, upss[u].folded);
         cairo_set_font_size(cr, 12.5);
         cairo_select_font_face(cr, "DejaVu Sans",
                                CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
@@ -3240,6 +3333,10 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
         else
             rgb(cr, pal->text);
         cairo_show_text(cr, upss[u].label);
+        upss[u].hit[0] = f.left - 22;
+        upss[u].hit[1] = py;
+        cairo_get_current_point(cr, &upss[u].hit[2], &upss[u].hit[3]);
+        upss[u].hit[3] = py + 22;
 
         /* Which device it is, after the name: maker and model, without the
          * serial number (that is in the sidebar's tooltip)
@@ -3288,13 +3385,19 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             double endx, endy;
 
             cairo_get_current_point(cr, &endx, &endy);
-            draw_power(cr, &f, u, py + 16, endx);
+            cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                                   CAIRO_FONT_WEIGHT_NORMAL);
+            cairo_set_font_size(cr, 11);
+            rgb(cr, pal->dim);
+            draw_pline(cr, &f, &plines[u], py + 16, endx);
         }
         cairo_select_font_face(cr, "DejaVu Sans",
                                CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         cairo_set_font_size(cr, 11);
         py += 22;
         gtop = py;
+        if (upss[u].folded)
+            continue;
 
         /* A UPS not read yet: an empty panel, so the layout doesn't jump when
          * its first reading comes in.
@@ -3327,6 +3430,9 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
         }
         draw_span_info(cr, &f, u, gtop, py);
     }
+
+    if (npanels == 0)
+        return FALSE;               /* all folded: no graphs to time */
 
     /* Time axis: about six labels, on round local times (whole hours, local
      * midnight for days); over more than a day, a label at midnight is the
@@ -3379,6 +3485,31 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
         rgb(cr, pal->text);
         cairo_move_to(cr, hover_x - te.x_advance / 2, bottom + 18);
         cairo_show_text(cr, tbuf);
+    }
+    return FALSE;
+}
+
+/* A click on a UPS's switch or name in the graphs folds its graph away, or
+ * shows it again.
+ */
+static gboolean
+clicked(GtkWidget *w, GdkEventButton *ev, gpointer data)
+{
+    struct ups *u;
+    int i;
+
+    (void)data;
+    if (ev->type != GDK_BUTTON_PRESS || ev->button != 1)
+        return FALSE;
+    for (i = 0; i < nups; i++) {
+        u = &upss[i];
+        if (u->hit[2] > 0 && ev->x >= u->hit[0] && ev->x <= u->hit[2] &&
+            ev->y >= u->hit[1] && ev->y <= u->hit[3]) {
+            u->folded = !u->folded;
+            gtk_widget_queue_draw(w);
+            save_soon();
+            return TRUE;
+        }
     }
     return FALSE;
 }
@@ -3909,11 +4040,12 @@ main(int argc, char *argv[])
     area = gtk_drawing_area_new();
     gtk_widget_add_events(area, GDK_POINTER_MOTION_MASK |
                           GDK_LEAVE_NOTIFY_MASK | GDK_SCROLL_MASK |
-                          GDK_SMOOTH_SCROLL_MASK);
+                          GDK_SMOOTH_SCROLL_MASK | GDK_BUTTON_PRESS_MASK);
     g_signal_connect(area, "draw", G_CALLBACK(draw), NULL);
     g_signal_connect(area, "motion-notify-event", G_CALLBACK(motion), NULL);
     g_signal_connect(area, "leave-notify-event", G_CALLBACK(leave), NULL);
     g_signal_connect(area, "scroll-event", G_CALLBACK(wheel), NULL);
+    g_signal_connect(area, "button-press-event", G_CALLBACK(clicked), NULL);
     gtk_paned_pack2(GTK_PANED(paned), area, TRUE, FALSE);
 
     gtk_widget_show_all(win);
