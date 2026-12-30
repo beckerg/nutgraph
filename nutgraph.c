@@ -1185,21 +1185,34 @@ log_dir(const struct ups *u)
 
 /* Read ups-idle.csv, the verified idle draws by model: lines of
  * "device.model,W,source", "#" for comments.  Models match without regard
- * to case or the blanks around them.  No file, no table.
+ * to case or the blanks around them.  The one next to the program first
+ * (prog is argv[0], found in PATH if it has no directory), so a build runs
+ * with its own without being installed; else the installed one.  No file,
+ * no table.
  */
 static void
-idle_load(void)
+idle_load(const char *prog)
 {
-    char *path, *line = NULL, **f, *key;
+    char *path, *dir, *exe, *line = NULL, **f, *key;
     struct tidle *ti;
     size_t cap = 0;
     double w;
-    FILE *fp;
+    FILE *fp = NULL;
 
     idletab = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    path = g_build_filename(DATADIR, "ups-idle.csv", NULL);
-    fp = fopen(path, "r");
-    g_free(path);
+    if ((exe = g_find_program_in_path(prog)) != NULL) {
+        dir = g_path_get_dirname(exe);
+        path = g_build_filename(dir, "ups-idle.csv", NULL);
+        fp = fopen(path, "r");
+        g_free(path);
+        g_free(dir);
+        g_free(exe);
+    }
+    if (fp == NULL) {
+        path = g_build_filename(DATADIR, "ups-idle.csv", NULL);
+        fp = fopen(path, "r");
+        g_free(path);
+    }
     if (fp == NULL)
         return;
 
@@ -3646,6 +3659,7 @@ main(int argc, char *argv[])
     GKeyFile *kf;
     gboolean iflag = FALSE, kflag = FALSE, wflag = FALSE;
     char buf[32], **specs;
+    const char *self = argv[0];     /* before argv moves past the options */
     unsigned w, nwin;
     int ch, i, width, height, x, y;
     gboolean placed = FALSE;
@@ -3919,7 +3933,7 @@ main(int argc, char *argv[])
     /* The history of last time, from the files, before the first reading
      * (which names each UPS's model, so the idle table first)
      */
-    idle_load();
+    idle_load(self);
     for (i = 0; i < nups; i++) {
         upss[i].tidle = idle_of_ident(upss[i].ident);
         load_history(i);
