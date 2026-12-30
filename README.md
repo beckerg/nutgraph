@@ -2,7 +2,7 @@
 
 nutgraph graphs the readings of one or more UPSes live, in a window: watts, volt-amperes, load, voltages, battery charge, runtime, temperatures, anything numeric the UPS reports. It reads them from [Network UPS Tools](https://networkupstools.org/) (NUT), so it works with every UPS that NUT supports, from any vendor, on the local machine or on other hosts, side by side.
 
-![nutgraph with four UPSes over an hour, each read at its own learned interval: two had outages, shown as red bands, and one is not answering](screenshot.png)
+![nutgraph with four UPSes over six hours: each title line gives the status, voltage, load and runtime, and the power and its cost; one UPS is on battery in red, another is charging, and the bold line on top adds them all up](screenshot.png)
 
 ## Features
 
@@ -17,6 +17,7 @@ nutgraph graphs the readings of one or more UPSes live, in a window: watts, volt
 - Each graph's title shows the UPS's average power over the Range and, with `cost=` (per kWh) in the config, what it costs per day and month; `overhead=` adds the UPS's own losses (a power meter at its plug against `ups.realpower` gives the factor), globally or per UPS in its `[ups ...]` section.  `idle=` (per UPS, in W) adds what the UPS itself draws regardless of the load, measured at its plug with nothing plugged into it.  nutgraph also graphs that power at the wall as its own variable, `wall.realpower` (section "wall").  A UPS that says 0 W but some VA (a load too small for its watt meter) counts its VA times `pf=` (per UPS, default 0.5), marked as an estimate.  Without it, nutgraph takes the model's value from `ups-idle.csv`, a small table of verified values (ENERGY STAR listings checked against the model NUT reports, and measurements); additions welcome. A `ups-idle.csv` next to the program comes first, so `./nutgraph` in the build directory uses the repo's copy without installing.
 - A running total of the last 30 days under each UPS in the sidebar (kWh, and the cost with `cost=` set, plus how much of the 30 days was measured), from a small per-day energy log kept for good.  With two or more UPSes, a bold line adds them all up, above the graphs for the time window shown and under the UPSes for the 30 days.
 - A click on the triangle before a UPS's name in the graphs (or on the name) folds its graph away and keeps its title line with power and cost; with all folded, the window is a compact cost list.
+- Each title line shows the UPS's status, battery charge while on battery or charging, voltage, load and runtime between its name and its power: dim while online, red and blinking while on battery, low, shutting down or overloaded.
 - Dark graphs with a dark GTK theme, or set with `theme=dark` (or `light`) in the config.
 - Styles: lines from reading to reading (with a dot on each reading once they are far enough apart), steps that hold each reading until the next, or dots alone, nothing claimed between readings; Auto, the default, shows dots while the readings are a pixel or more apart and steps once they crowd closer.
 - The UPSes, the variables ticked, the open sections, the interval, the history kept, the time window, the style and the window's size and position are saved in `~/.config/nutgraph/nutgraph.conf` and come back at the next start.

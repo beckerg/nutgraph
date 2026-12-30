@@ -1,0 +1,15 @@
+# What a UPS draws itself at the wall, in W, by its model as NUT reports it
+# (device.model, matched without regard to case or surrounding blanks).
+# nutgraph adds it to the UPS's power, unless its section in the config has
+# its own idle=.
+#
+# Only verified values belong here:
+#   energystar  the 0 % load input power of an ENERGY STAR listing
+#               (data.energystar.gov, dataset ifxy-2uty) under exactly
+#               this model, checked against what the UPS reports to NUT
+#   measured    a power meter between the outlet and the UPS, with nothing
+#               plugged into the UPS, on mains and done charging
+#
+# device.model,W,source
+CP1500PFCLCDa,3.56,energystar
+Ellipse PRO 700,10,measured

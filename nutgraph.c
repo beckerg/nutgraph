@@ -91,7 +91,7 @@
 #define MAXUPS          16
 #define GRID_PX         30              /* least pixels between grid lines */
 #define GRID_MIN        4               /* least grid lines in a panel */
-#define GRAPH_GAP       7               /* pixels between one UPS's graph and the next */
+#define GRAPH_GAP       12              /* pixels between one UPS's graph and the next */
 #define HATCH           6               /* pixels between the lines of a hatched band */
 #define DOT_GAP         6               /* pixels between readings that get dots on lines */
 #define DOT_OUT         1.0             /* Auto: dots while readings are this far apart */
@@ -147,6 +147,12 @@ struct ups {
     double              idle;       /* its own draw at the wall (W), or 0 */
     const struct tidle *tidle;      /* or its model's (ups-idle.csv) */
     double              pf;         /* its VA's power factor, or 0 */
+    char               *state;      /* ups.status of its last reading */
+    double              load;       /* and its ups.load, battery.runtime */
+    double              runtime;    /* (s) and battery.charge, or NAN */
+    double              charge;
+    double              vin;        /* and input.voltage, output.voltage */
+    double              vout;
     GArray             *edays;      /* energy per day (struct eday), oldest first */
     gint64              etlast;     /* the last power reading counted, or 0 */
     double              elast;      /* its power (W, before the overhead) */
@@ -220,6 +226,7 @@ struct reading {
     char       *model;  /* device.model, or ups.model */
     char       *serial; /* device.serial, or ups.serial */
     char       *location; /* device.location */
+    char       *status;   /* ups.status */
 };
 
 static struct ups   upss[MAXUPS];
@@ -510,6 +517,8 @@ keep_text(struct reading *r, const char *name, char *value)
         slot = &r->serial;
     else if (strcmp(name, "device.location") == 0)
         slot = &r->location;
+    else if (strcmp(name, "ups.status") == 0)
+        slot = &r->status;
     if (slot == NULL)
         return FALSE;
 
@@ -2144,6 +2153,10 @@ store(gpointer data)
         device(r->ups, r->t, r->mfr, r->model, r->serial, TRUE);
         g_free(u->nutloc);
         u->nutloc = r->location;    /* where its NUT host says it is */
+        g_free(u->state);
+        u->state = r->status;       /* OL, OB LB, OL CHRG ... */
+        r->status = NULL;
+        u->load = u->runtime = u->charge = u->vin = u->vout = NAN;
         r->location = NULL;
         log_reading(u, r);
     }
@@ -2173,7 +2186,15 @@ store(gpointer data)
         else if (strcmp(p->var, "ups.power") == 0)
             pva = p->val;
         else if (strcmp(p->var, "ups.load") == 0)
-            pload = p->val;
+            pload = u->load = p->val;
+        else if (strcmp(p->var, "battery.runtime") == 0)
+            u->runtime = p->val;
+        else if (strcmp(p->var, "battery.charge") == 0)
+            u->charge = p->val;
+        else if (strcmp(p->var, "input.voltage") == 0)
+            u->vin = p->val;
+        else if (strcmp(p->var, "output.voltage") == 0)
+            u->vout = p->val;
         else if (strcmp(p->var, "ups.realpower.nominal") == 0)
             pnom = p->val;
         if (strcmp(p->var, "driver.parameter.pollinterval") == 0)
@@ -2304,6 +2325,7 @@ store(gpointer data)
     g_free(r->model);
     g_free(r->serial);
     g_free(r->location);
+    g_free(r->status);
     g_free(r);
     gtk_widget_queue_draw(area);
     return G_SOURCE_REMOVE;
@@ -2598,6 +2620,107 @@ fold_switch(cairo_t *cr, double x, double y, gboolean folded)
     cairo_fill(cr);
 }
 
+/* Whether a word is in ups.status ("OL CHRG", "OB DISCHRG LB", ...).
+ */
+static gboolean
+has_word(const char *status, const char *word)
+{
+    size_t n = strlen(word);
+    const char *p;
+
+    for (p = status; p != NULL && (p = strstr(p, word)) != NULL; p += n)
+        if ((p == status || p[-1] == ' ') && (p[n] == '\0' || p[n] == ' '))
+            return TRUE;
+    return FALSE;
+}
+
+/* What a UPS's last reading says, for the middle of its title line: its
+ * status in words, with its battery's charge while it is on battery or
+ * charging ("ON BATTERY 87%", "charging 94%, online"), its voltage (the
+ * line's on mains, its own output's on battery), its load (a bare number,
+ * for st_label() to name) and its runtime; *bt stays empty.  Critical
+ * (*crit) is what needs looking at now: on battery, low battery, shutting
+ * down, overload, output off, replace battery; notable (*note) is what it is
+ * doing besides plain online: charging, AVR, bypass, calibrating, put before
+ * "online".  FALSE if it says nothing.
+ */
+static gboolean
+status_parts(const struct ups *u, char *st, char *vt, char *ld, char *rt,
+             char *bt, size_t len, gboolean *crit, gboolean *note)
+{
+    const char *s = u->state;
+    double v;
+    int m;
+
+    *crit = *note = FALSE;
+    *st = *vt = *ld = *rt = *bt = '\0';
+    if (s == NULL || *s == '\0')
+        return FALSE;
+    *crit = TRUE;
+    if (has_word(s, "FSD"))
+        snprintf(st, len, "SHUTTING DOWN");
+    else if (has_word(s, "OB") && has_word(s, "LB"))
+        snprintf(st, len, "LOW BATTERY");
+    else if (has_word(s, "OB"))
+        snprintf(st, len, "ON BATTERY");
+    else if (has_word(s, "OVER"))
+        snprintf(st, len, "OVERLOAD");
+    else if (has_word(s, "OFF"))
+        snprintf(st, len, "OUTPUT OFF");
+    else if (has_word(s, "RB"))
+        snprintf(st, len, "REPLACE BATTERY");
+    else {
+        /* What it does besides first, so that "online" lines up */
+        *crit = FALSE;
+        if (has_word(s, "CHRG") && !isnan(u->charge))
+            snprintf(st, len, "charging %.0f%%, ", u->charge);
+        else if (has_word(s, "CHRG"))
+            g_strlcat(st, "charging, ", len);
+        if (has_word(s, "BOOST"))
+            g_strlcat(st, "AVR boost, ", len);
+        if (has_word(s, "TRIM"))
+            g_strlcat(st, "AVR trim, ", len);
+        if (has_word(s, "BYPASS"))
+            g_strlcat(st, "bypass, ", len);
+        if (has_word(s, "CAL"))
+            g_strlcat(st, "calibrating, ", len);
+        *note = *st != '\0';
+        if (*note)
+            strcpy(st + strlen(st) - 2, " ");   /* no comma before online */
+        g_strlcat(st, has_word(s, "OL") ? "online" : s, len);
+    }
+    v = has_word(s, "OB") ? u->vout : u->vin;
+    if (!isnan(v) && v > 0)
+        snprintf(vt, len, "%.0fV", v);
+    if (!isnan(u->load))
+        snprintf(ld, len, "%.0f%%", u->load);
+    if (!isnan(u->runtime)) {
+        m = (int)(u->runtime / 60 + 0.5);
+        if (m == 0 && u->runtime > 0)
+            snprintf(rt, len, "<1 min");
+        else
+            snprintf(rt, len, "%d min", m);
+    }
+    if (*crit && has_word(s, "OB") && !isnan(u->charge)) {
+        snprintf(bt, len, " %.0f%%", u->charge);
+        g_strlcat(st, bt, len);     /* ON BATTERY 87%: what is left */
+        *bt = '\0';
+    }
+    return TRUE;
+}
+
+/* Whether a UPS's status is critical, for the blink.
+ */
+static gboolean
+status_crit(const struct ups *u)
+{
+    char st[64], vt[64], ld[64], rt[64], bt[64];
+    gboolean crit, note;
+
+    return status_parts(u, st, vt, ld, rt, bt, sizeof(ld), &crit, &note) &&
+        crit;
+}
+
 /* A power line's figures, each in a column of its own, so that they line up
  * from one UPS to the next: the average with its error ("≈ " first for an
  * estimate), kWh a day, and with cost what that comes to a day and a month.
@@ -2710,6 +2833,192 @@ draw_pline(cairo_t *cr, const struct frame *f, const struct pline *pl,
     }
 }
 
+/* The statuses' columns, the same on every title line: the status, the
+ * voltage, the load, the runtime, the battery, at stx, as wide as stw[],
+ * stn of them dropped (voltage, load, battery, runtime in that order) where
+ * the lines are short; stn 5 for none shown.
+ */
+static double       stw[5], stsep, stgap, stx;   /* " \302\267 ", " " */
+static int          stn;
+
+/* Whether column i (0 status, 1 voltage, 2 load, 3 runtime, 4 battery) shows
+ * with drop columns dropped.
+ */
+static gboolean
+st_shows(int i, int drop)
+{
+    return i == 0 || (i == 1 && drop < 1) || (i == 2 && drop < 2) ||
+        (i == 3 && drop < 4) || (i == 4 && drop < 3);
+}
+
+/* The name that goes before column i's number, at the left of its column:
+ * "load", "battery", or none.
+ */
+static const char *
+st_label(int i)
+{
+    return i == 2 ? "load " : i == 4 ? "battery " : NULL;
+}
+
+/* Lay the statuses out for this frame: their columns' widths over every
+ * UPS that answers (each in its own weight, so a critical one in bold fits
+ * too, and the columns stay tight otherwise), and where the block starts:
+ * centered between the longest name and model and the power figures,
+ * dropping columns until it fits there.
+ */
+static void
+status_layout(cairo_t *cr, const struct frame *f)
+{
+    char p[5][64], *model, *sl;
+    double endx[MAXUPS], costx, lo = f->left, hi = f->right, w, x;
+    gboolean crit, note, any = FALSE, anycrit = FALSE;
+    cairo_text_extents_t te;
+    int u, i, drop;
+
+    memset(stw, 0, sizeof(stw));
+    stn = 5;
+    for (u = 0; u < nups; u++) {
+        endx[u] = -1;
+        if (upss[u].down != 0 ||
+            !status_parts(&upss[u], p[0], p[1], p[2], p[3], p[4],
+                          sizeof(p[0]), &crit, &note))
+            continue;
+        /* In its own weight: the columns widen for a critical one in bold,
+         * and stay tight otherwise
+         */
+        anycrit = anycrit || crit;
+        cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                               crit ? CAIRO_FONT_WEIGHT_BOLD :
+                               CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, 11);
+        for (i = 0; i < 5; i++) {
+            double lw = 0;
+
+            if (st_label(i) != NULL) {
+                if (p[i][0] == '\0')
+                    continue;
+                cairo_text_extents(cr, st_label(i), &te);
+                lw = te.x_advance;  /* as wide as the widest load, no wider */
+            }
+            cairo_text_extents(cr, p[i], &te);
+            stw[i] = fmax(stw[i], lw + te.x_advance);
+        }
+        /* Where its name and model end, as its title draws them */
+        cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                               CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 12.5);
+        cairo_text_extents(cr, upss[u].label, &te);
+        endx[u] = f->left + te.x_advance;
+        if (upss[u].ident != NULL) {
+            model = g_strdup(upss[u].ident);
+            if ((sl = strstr(model, " / ")) != NULL)
+                *sl = '\0';
+            cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                                   CAIRO_FONT_WEIGHT_NORMAL);
+            cairo_set_font_size(cr, 11);
+            cairo_text_extents(cr, "   ", &te);
+            endx[u] += te.x_advance;
+            cairo_text_extents(cr, model, &te);
+            endx[u] += te.x_advance;
+            g_free(model);
+        }
+        costx = f->right;
+        if (plines[u].ok) {
+            costx -= colsep * (plines[u].n - 1);
+            for (i = 0; i < plines[u].n; i++)
+                costx -= colw[i];
+        }
+        lo = any ? fmax(lo, endx[u] + 24) : endx[u] + 24;
+        hi = any ? fmin(hi, costx - 24) : costx - 24;
+        any = TRUE;
+    }
+    if (!any)
+        return;
+    cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                           anycrit ? CAIRO_FONT_WEIGHT_BOLD :
+                           CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 11);
+    cairo_text_extents(cr, "  \302\267  ", &te);
+    stsep = te.x_advance;
+    cairo_text_extents(cr, " ", &te);
+    stgap = te.x_advance;           /* the volts right after the status */
+    for (drop = 0; drop < 5; drop++) {
+        w = stw[0];
+        for (i = 1; i < 5; i++)
+            if (st_shows(i, drop) && stw[i] > 0)
+                w += (i == 1 ? stgap : stsep) + stw[i];
+        x = (lo + hi - w) / 2;      /* centered in the room the lines leave */
+        if (x >= lo) {
+            stx = x;
+            stn = drop;
+            return;
+        }
+    }
+}
+
+/* Draw a UPS's status at y in its columns, in the current color: each part
+ * at the right of its column, against the dot after it, and a number's name
+ * ("load", "battery") at the left of its column.
+ */
+static void
+draw_status(cairo_t *cr, const struct ups *u, double y)
+{
+    char p[5][64], *sl;
+    const char *base;
+    gboolean crit, note;
+    cairo_text_extents_t te;
+    cairo_pattern_t *pat;
+    double x = stx, dot;
+    int i;
+
+    if (stn >= 5 || !status_parts(u, p[0], p[1], p[2], p[3], p[4],
+                                  sizeof(p[0]), &crit, &note))
+        return;
+    cairo_text_extents(cr, "  \302\267  ", &te);
+    dot = (stsep - te.x_advance) / 2;   /* a normal dot in a bold one's room */
+    cairo_text_extents(cr, p[0], &te);
+    cairo_move_to(cr, x + stw[0] - te.x_advance, y);
+    base = has_word(u->state, "OL") ? "online" : u->state;
+    if (note && strlen(p[0]) > strlen(base)) {
+        /* What it does besides, before its "online": charging in dim red,
+         * as the battery isn't full yet; the rest in the line's color
+         */
+        sl = p[0] + strlen(p[0]) - strlen(base) - 1;   /* the space */
+        pat = cairo_pattern_reference(cairo_get_source(cr));
+        *sl = '\0';
+        if (strstr(p[0], "charging") != NULL)
+            cairo_set_source_rgba(cr, pal->alert[0], pal->alert[1],
+                                  pal->alert[2], 0.7);
+        cairo_show_text(cr, p[0]);
+        cairo_set_source(cr, pat);
+        cairo_pattern_destroy(pat);
+        *sl = ' ';
+        cairo_show_text(cr, sl);
+    } else {
+        cairo_show_text(cr, p[0]);   /* at the right of its column too */
+    }
+    x += stw[0];
+    for (i = 1; i < 5; i++) {
+        double sep = i == 1 ? stgap : stsep;    /* no dot before the volts */
+
+        if (!st_shows(i, stn) || stw[i] == 0)
+            continue;
+        if (p[i][0] != '\0') {
+            if (i > 1) {
+                cairo_move_to(cr, x + dot, y);
+                cairo_show_text(cr, "  \302\267  ");
+            }
+            if (st_label(i) != NULL) {
+                cairo_move_to(cr, x + sep, y);
+                cairo_show_text(cr, st_label(i));
+            }
+            cairo_text_extents(cr, p[i], &te);
+            cairo_move_to(cr, x + sep + stw[i] - te.x_advance, y);
+            cairo_show_text(cr, p[i]);
+        }
+        x += sep + stw[i];
+    }
+}
 
 /* A UPS's outages as bands across a panel, behind its lines: light red where
  * the UPS didn't answer (a fact: nutgraph was looking), hatched grey where
@@ -3284,6 +3593,8 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
         char what[32];
         int n = power_layout(cr, &f);
 
+        status_layout(cr, &f);
+
         if (n >= 2) {
             cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
                                    CAIRO_FONT_WEIGHT_BOLD);
@@ -3380,9 +3691,16 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             cairo_show_text(cr, msg);
         }
 
-        /* Its average power and what it costs, at the right */
+        /* Its average power and what it costs, at the right; and between
+         * that and its name, unless it isn't answering, its status, in the
+         * columns every line shares: critical in bold red that turns light
+         * for one second in five, notable in the text's color, plain online
+         * dim.
+         */
         {
+            char st[64], vt[64], ld[64], rt[64], bt[64];
             double endx, endy;
+            gboolean crit, note;
 
             cairo_get_current_point(cr, &endx, &endy);
             cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
@@ -3390,6 +3708,21 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             cairo_set_font_size(cr, 11);
             rgb(cr, pal->dim);
             draw_pline(cr, &f, &plines[u], py + 16, endx);
+            if (upss[u].down == 0 &&
+                status_parts(&upss[u], st, vt, ld, rt, bt, sizeof(st), &crit,
+                             &note)) {
+                if (crit) {
+                    cairo_select_font_face(cr, "DejaVu Sans",
+                                           CAIRO_FONT_SLANT_NORMAL,
+                                           CAIRO_FONT_WEIGHT_BOLD);
+                    cairo_set_source_rgba(cr, pal->alert[0], pal->alert[1],
+                                          pal->alert[2],
+                                          f.now % 5 == 1 ? 0.35 : 1.0);
+                } else {
+                    rgb(cr, note ? pal->text : pal->dim);
+                }
+                draw_status(cr, &upss[u], py + 16);
+            }
         }
         cairo_select_font_face(cr, "DejaVu Sans",
                                CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
@@ -3584,7 +3917,7 @@ tick(gpointer data)
 
     (void)data;
     for (u = 0; u < nups; u++)
-        blink = blink || upss[u].down != 0;
+        blink = blink || upss[u].down != 0 || status_crit(&upss[u]);
     col = (gint64)floor(now / ((double)window * 60 / MAX(width, 1)));
     if (col != last || (blink && (now % 5 == 1 || now % 5 == 2))) {
         last = col;

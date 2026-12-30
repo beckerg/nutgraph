@@ -56,6 +56,17 @@ In the graphs, a click on the triangle before a UPS's name, or on the name,
 folds its graph away and leaves its title line, with its power and cost;
 another shows it again.
 With all of them folded, the window is a list of what each UPS draws.
+Between a UPS's name and its power, its title line gives its status, with
+its battery's charge while it is on battery or charging, and voltage (the
+line's on mains, its own output's on battery), its load and its runtime,
+each in a column the lines share: dim while it is plainly online; in the
+text's color while it corrects the voltage or runs on bypass, with
+.Dq charging
+in dim red while its battery fills; and in bold red that turns light for a
+second in every five while it is on battery, low, shutting down,
+overloaded, its output off, or its battery needs replacing.
+Where the lines are short, the voltage goes first, then the load, then
+the runtime.
 Every reading fetches all of a UPS's numeric variables, so a variable ticked
 later shows its history from the start.
 With the interval at
