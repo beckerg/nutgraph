@@ -102,6 +102,12 @@
 #define LEARN_GAPS      5               /* auto: a variable's gaps to learn from, at least */
 #define AUTO_GRACE      60              /* auto: seconds away from it that keep what was learned */
 
+#define PF_GUESS        0.5             /* a too small load's power factor */
+
+#ifndef DATADIR
+#define DATADIR         "/usr/local/share/nutgraph"     /* ups-idle.csv */
+#endif
+
 enum group {
     G_POWER, G_PERCENT, G_VOLT, G_AMP, G_HZ, G_TEMP, G_TIME, G_OTHER, NGROUPS
 };
@@ -136,6 +142,9 @@ struct ups {
     int                 pollint;    /* its driver.parameter.pollinterval, or 0 */
     int                 pollfreq;   /* its driver.parameter.pollfreq, or 0 */
     double              overhead;   /* its own overhead, or 0 for the global one */
+    double              idle;       /* its own draw at the wall (W), or 0 */
+    const struct tidle *tidle;      /* or its model's (ups-idle.csv) */
+    double              pf;         /* its VA's power factor, or 0 */
     GArray             *edays;      /* energy per day (struct eday), oldest first */
     gint64              etlast;     /* the last power reading counted, or 0 */
     double              elast;      /* its power (W, before the overhead) */
@@ -175,13 +184,24 @@ struct span {
 
 /* A UPS's energy on a day, before the overhead: how many Wh, over how many
  * seconds of readings, and from what: i for input.realpower (the wall), r
- * for ups.realpower (its output), l for its load times its nominal power.
+ * for ups.realpower (its output), v for its VA times the power factor
+ * (ups.power, when its watt meter says 0), l for its load times its nominal
+ * power.
  */
 struct eday {
     char    day[12];    /* YYYY-MM-DD, local */
     double  wh;
     double  secs;
     char    src;
+};
+
+/* A model's own draw at the wall from ups-idle.csv, which holds only
+ * verified values: an ENERGY STAR listing under the model as NUT reports it,
+ * or a measurement with nothing plugged into the UPS.
+ */
+struct tidle {
+    double  w;
+    char   *src;        /* "energystar", "measured" */
 };
 
 struct pair {
@@ -212,9 +232,11 @@ static double       hover_x = -1;
 static int          bandpct = 85;      /* outage bands: % of a panel's height */
 static double       cost;              /* price of a kWh, 0 for no costs shown */
 static double       overhead = 1.0;    /* the wall's power over the UPS's output */
+static GHashTable  *idletab;           /* ups-idle.csv: model -> tidle */
 static char        *currency;          /* shown before a cost ("$") */
 static GtkWidget   *area;
 static GtkWidget   *mainwin, *mainpaned, *rangebox, *sidebox;
+static GtkWidget   *totallabel;        /* all the UPSes' last 30 days */
 static gboolean     vflag;                  /* -v given: it beats saved ticks */
 static char        *conf_path;
 static int          keep = 1;               /* -k: days of history kept */
@@ -290,6 +312,8 @@ static const int    windows[] = { 5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480
 static void log_mark(struct ups *u, gint64 t, const char *what, const char *err);
 static gboolean energy_save_all(gpointer data);
 static gboolean fit_sidebar(gpointer data);
+static struct series *series_of(int ups, const char *var);
+static double idle_w(const struct ups *u);
 
 static void
 usage(void)
@@ -630,6 +654,14 @@ save_conf(void)
             g_ascii_formatd(num, sizeof(num), "%g", upss[u].overhead);
             g_key_file_set_string(kf, group, "overhead", num);
         }
+        if (upss[u].idle > 0) {
+            g_ascii_formatd(num, sizeof(num), "%g", upss[u].idle);
+            g_key_file_set_string(kf, group, "idle", num);
+        }
+        if (upss[u].pf > 0) {
+            g_ascii_formatd(num, sizeof(num), "%g", upss[u].pf);
+            g_key_file_set_string(kf, group, "pf", num);
+        }
         if (upss[u].location != NULL)
             g_key_file_set_string(kf, group, "location", upss[u].location);
         if (upss[u].sections == NULL) {
@@ -899,6 +931,12 @@ load_ups_conf(GKeyFile *kf, int u)
     d = g_key_file_get_double(kf, group, "overhead", NULL);
     if (d >= 1 && d <= 2)
         upss[u].overhead = d;       /* its own, measured */
+    d = g_key_file_get_double(kf, group, "idle", NULL);
+    if (d > 0 && d <= 1000)
+        upss[u].idle = d;           /* its own draw, measured */
+    d = g_key_file_get_double(kf, group, "pf", NULL);
+    if (d > 0 && d <= 1)
+        upss[u].pf = d;             /* its small loads' power factor */
     upss[u].location = g_key_file_get_string(kf, group, "location", NULL);
     if (upss[u].location != NULL && *g_strstrip(upss[u].location) == '\0') {
         g_free(upss[u].location);
@@ -1145,6 +1183,178 @@ log_dir(const struct ups *u)
     return g_build_filename(g_get_user_data_dir(), "nutgraph", u->spec, NULL);
 }
 
+/* Read ups-idle.csv, the verified idle draws by model: lines of
+ * "device.model,W,source", "#" for comments.  Models match without regard
+ * to case or the blanks around them.  No file, no table.
+ */
+static void
+idle_load(void)
+{
+    char *path, *line = NULL, **f, *key;
+    struct tidle *ti;
+    size_t cap = 0;
+    double w;
+    FILE *fp;
+
+    idletab = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    path = g_build_filename(DATADIR, "ups-idle.csv", NULL);
+    fp = fopen(path, "r");
+    g_free(path);
+    if (fp == NULL)
+        return;
+
+    while (getline(&line, &cap, fp) > 0) {
+        g_strstrip(line);
+        if (*line == '#' || *line == '\0')
+            continue;
+        f = g_strsplit(line, ",", -1);
+        if (g_strv_length(f) >= 3 && (w = g_ascii_strtod(f[1], NULL)) > 0) {
+            key = g_ascii_strdown(g_strstrip(f[0]), -1);
+            ti = g_new(struct tidle, 1);
+            ti->w = w;
+            ti->src = g_strdup(g_strstrip(f[2]));
+            g_hash_table_replace(idletab, key, ti);
+        }
+        g_strfreev(f);
+    }
+    free(line);
+    fclose(fp);
+}
+
+/* A model's row in ups-idle.csv, or NULL.
+ */
+static const struct tidle *
+idle_of(const char *model)
+{
+    const struct tidle *ti;
+    char *key;
+
+    if (idletab == NULL || model == NULL)
+        return NULL;
+    key = g_ascii_strdown(model, -1);
+    ti = g_hash_table_lookup(idletab, g_strstrip(key));
+    g_free(key);
+    return ti;
+}
+
+/* The same from a device as nutgraph names it ("mfr model / serial", saved
+ * in the config and the history): the row whose model is in it as a whole
+ * word, so the idle counts from the start, before the first reading.
+ */
+static const struct tidle *
+idle_of_ident(const char *ident)
+{
+    GHashTableIter it;
+    gpointer key, val;
+    const char *p;
+    char *low;
+    size_t n;
+    const struct tidle *ti = NULL;
+
+    if (idletab == NULL || ident == NULL)
+        return NULL;
+    low = g_ascii_strdown(ident, -1);
+    g_hash_table_iter_init(&it, idletab);
+    while (ti == NULL && g_hash_table_iter_next(&it, &key, &val)) {
+        n = strlen(key);
+        for (p = low; ti == NULL && (p = strstr(p, key)) != NULL; p++)
+            if ((p == low || p[-1] == ' ') && (p[n] == '\0' || p[n] == ' '))
+                ti = val;
+    }
+    g_free(low);
+    return ti;
+}
+
+/* The power factor to take a UPS's VA at when its watt meter says 0: pf= in
+ * its config section, or else PF_GUESS (small loads are mostly power
+ * supplies without power factor correction).
+ */
+static double
+pf_of(const struct ups *u)
+{
+    return u->pf > 0 ? u->pf : PF_GUESS;
+}
+
+/* A reading's power from the best source it has, before the overhead and the
+ * UPS's own draw, and where it came from (*src, 0 for none): the wall
+ * (input.realpower, i), the UPS's output (ups.realpower, r), its VA times
+ * the power factor where it says 0 W but some VA (v), or its load times its
+ * nominal power (l).
+ */
+static double
+reading_w(const struct ups *u, double pin, double preal, double pva,
+          double pload, double pnom, char *src)
+{
+    *src = 0;
+    if (!isnan(pin)) {
+        *src = 'i';
+        return pin;
+    }
+    if (!isnan(preal) && (preal > 0 || !(pva > 0))) {
+        *src = 'r';
+        return preal;
+    }
+    if (pva > 0) {
+        *src = 'v';
+        return pva * pf_of(u);
+    }
+    if (!isnan(pload) && !isnan(pnom)) {
+        *src = 'l';
+        return pload * pnom / 100;
+    }
+    return NAN;
+}
+
+/* A variable's value in the reading at t, or NAN.
+ */
+static double
+reading_at(int ups, const char *var, gint64 t)
+{
+    struct series *s;
+    guint n;
+
+    if ((s = series_of(ups, var)) == NULL || (n = s->t->len) == 0 ||
+        g_array_index(s->t, gint64, n - 1) != t)
+        return NAN;
+    return g_array_index(s->v, double, n - 1);
+}
+
+/* wall.realpower, nutgraph's own variable: what the UPS draws at the wall in
+ * the reading at t, with the overhead and its own draw (idle) where it gives
+ * its output, as in the power in its title.
+ */
+static void
+derive_wall(int ups, gint64 t)
+{
+    const struct ups *u = &upss[ups];
+    double w, oh;
+    char src;
+
+    w = reading_w(u, reading_at(ups, "input.realpower", t),
+                  reading_at(ups, "ups.realpower", t),
+                  reading_at(ups, "ups.power", t),
+                  reading_at(ups, "ups.load", t),
+                  reading_at(ups, "ups.realpower.nominal", t), &src);
+    if (src == 0)
+        return;
+    if (src != 'i') {
+        oh = u->overhead > 0 ? u->overhead : overhead;
+        w = w * oh + idle_w(u);
+    }
+    append(find_series(ups, "wall.realpower"), t, w);
+}
+
+/* What a UPS itself draws at the wall: idle= in its config section, or else
+ * its model's verified value, or else nothing.
+ */
+static double
+idle_w(const struct ups *u)
+{
+    if (u->idle > 0)
+        return u->idle;
+    return u->tidle != NULL ? u->tidle->w : 0;
+}
+
 /* The energy log: energy.csv next to the history files, one line per day
  * ("2026-12-28,1312.4,86290,r": Wh before the overhead, seconds of readings,
  * the source), kept for good.  The history files go after a few days; this
@@ -1202,7 +1412,8 @@ energy_add(struct ups *u, gint64 t0, gint64 t1, double w0, double w1, char src)
         e = eday_for(u, day);
         e->wh += (w0 + wm) / 2 * (double)(end - t0) / 3600;
         e->secs += (double)(end - t0);
-        e->src = src;
+        if (src != 'r' || (e->src != 'v' && e->src != 'l'))
+            e->src = src;           /* a day with estimates stays marked */
         w0 = wm;
         t0 = end;
     }
@@ -1292,25 +1503,25 @@ energy_save_all(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
-/* The last 30 days of a UPS's energy for the sidebar, with the overhead:
- * "30 d: 103 kWh · $16.50 (29.6 d)", the days in parentheses being how much
- * of the 30 its readings cover.  Empty if it has none.
+/* The last 30 days of a UPS's energy, with the overhead and its own draw
+ * (idle): Wh, the seconds its readings cover, and whether any of it is an
+ * estimate.  FALSE if it has none.
  */
-static void
-energy_text(int ups, char *buf, size_t len)
+static gboolean
+energy_sum(int ups, double *wh, double *secs, gboolean *est)
 {
     struct ups *u = &upss[ups];
     struct eday *e;
-    double wh = 0, secs = 0, oh, kwh;
-    char from[12], money[48] = "", amount[32], cover[24];
-    gboolean est = FALSE;
+    char from[12];
+    double oh;
     struct tm tm;
     time_t tt;
     guint i;
 
-    *buf = '\0';
+    *wh = *secs = 0;
+    *est = FALSE;
     if (u->edays == NULL)
-        return;
+        return FALSE;
     tt = time(NULL) - 29 * 86400;
     localtime_r(&tt, &tm);
     strftime(from, sizeof(from), "%F", &tm);
@@ -1319,13 +1530,25 @@ energy_text(int ups, char *buf, size_t len)
         e = &g_array_index(u->edays, struct eday, i);
         if (strcmp(e->day, from) < 0)
             continue;
-        wh += e->wh * (e->src == 'i' ? 1 : oh);
-        secs += e->secs;
-        est = est || e->src == 'l';
+        if (e->src == 'i')
+            *wh += e->wh;
+        else
+            *wh += e->wh * oh + idle_w(u) * e->secs / 3600;
+        *secs += e->secs;
+        *est = *est || e->src == 'l' || e->src == 'v';
     }
-    if (secs <= 0)
-        return;
-    kwh = wh / 1000;
+    return *secs > 0;
+}
+
+/* "30 d: 103 kWh · $16.50 (29.6 d)": the energy, its cost, and in
+ * parentheses how much of the 30 days the readings cover.
+ */
+static void
+energy_fmt(char *buf, size_t len, double wh, double secs, gboolean est)
+{
+    char money[48] = "", amount[32], cover[24];
+    double kwh = wh / 1000;
+
     if (cost > 0)
         snprintf(money, sizeof(money), " \302\267 %s%.2f",
                  currency != NULL ? currency : "$", kwh * cost);
@@ -1339,6 +1562,56 @@ energy_text(int ups, char *buf, size_t len)
         snprintf(cover, sizeof(cover), "%.1f d", secs / 86400);
     snprintf(buf, len, "30 d: %s%s%s (%s)", est ? "\342\211\210 " : "",
              amount, money, cover);
+}
+
+/* A UPS's last 30 days for the sidebar, empty if it has none.
+ */
+static void
+energy_text(int ups, char *buf, size_t len)
+{
+    double wh, secs;
+    gboolean est;
+
+    *buf = '\0';
+    if (energy_sum(ups, &wh, &secs, &est))
+        energy_fmt(buf, len, wh, secs, est);
+}
+
+/* All the UPSes' last 30 days at the bottom of the sidebar, in bold, once
+ * two or more have some: their energy added up, and the least any of them
+ * covers, so a gap in one doesn't hide.
+ */
+static void
+energy_total(void)
+{
+    double wh, secs, all = 0, least = 0;
+    gboolean est, anyest = FALSE;
+    char buf[128], *text;
+    int u, n = 0;
+
+    if (totallabel == NULL)
+        return;
+    for (u = 0; u < nups; u++) {
+        if (!energy_sum(u, &wh, &secs, &est))
+            continue;
+        all += wh;
+        least = n == 0 ? secs : fmin(least, secs);
+        anyest = anyest || est;
+        n++;
+    }
+    if (n < 2) {
+        gtk_widget_hide(totallabel);
+        return;
+    }
+    energy_fmt(buf, sizeof(buf), all, least, anyest);
+    if (n == nups)
+        text = g_markup_printf_escaped("<small><b>all: %s</b></small>", buf);
+    else
+        text = g_markup_printf_escaped("<small><b>%d of %d: %s</b></small>",
+                                       n, nups, buf);
+    gtk_label_set_markup(GTK_LABEL(totallabel), text);
+    gtk_widget_show(totallabel);
+    g_free(text);
 }
 
 /* Open today's file for a UPS, if it isn't already: at the first write and
@@ -1565,6 +1838,7 @@ device(int ups, gint64 t, const char *mfr, const char *model,
 
     if (model == NULL && serial == NULL)
         return;                     /* the UPS doesn't say */
+    u->tidle = idle_of(model);
 
     id = g_strdup_printf("%s%s%s%s%s", mfr != NULL ? mfr : "",
                          mfr != NULL ? " " : "", model != NULL ? model : "",
@@ -1715,6 +1989,7 @@ load_history(int ups)
                 if (f[2] != NULL) {
                     g_free(u->ident);
                     u->ident = g_strdup(f[2]);
+                    u->tidle = idle_of_ident(u->ident);
                 }
                 g_strfreev(f);
                 continue;
@@ -1724,6 +1999,7 @@ load_history(int ups)
                 if (*f[i] != '\0')
                     append(g_ptr_array_index(hdr, i - 1), t,
                            g_ascii_strtod(f[i], NULL));
+            derive_wall(ups, t);
             span_end(u, t);
             u->last_ok = t;
             u->down = 0;
@@ -1838,7 +2114,8 @@ store(gpointer data)
     struct series *s;
     gint64 gap;
     double last;
-    double pin = NAN, preal = NAN, pload = NAN, pnom = NAN, w = NAN;
+    double pin = NAN, preal = NAN, pva = NAN, pload = NAN, pnom = NAN;
+    double w = NAN;
     char src = 0, energy[96];
     char when[16], since[32], *name, *head, *text;
     guint i;
@@ -1875,6 +2152,8 @@ store(gpointer data)
             pin = p->val;
         else if (strcmp(p->var, "ups.realpower") == 0)
             preal = p->val;
+        else if (strcmp(p->var, "ups.power") == 0)
+            pva = p->val;
         else if (strcmp(p->var, "ups.load") == 0)
             pload = p->val;
         else if (strcmp(p->var, "ups.realpower.nominal") == 0)
@@ -1916,24 +2195,18 @@ store(gpointer data)
     default_ticks(r->ups);
 
     /* Its power for the energy log, from the best source it has, and the
-     * energy since its last reading (if that counted and came from the same
-     * source)
+     * energy since its last reading (if that counted, and both are the wall
+     * or both its output).  A UPS that says 0 W, or no W, but some VA has a
+     * load too small for its watt meter: its VA times the power factor.
      */
     if (r->err == NULL) {
-        if (!isnan(pin)) {
-            w = pin;
-            src = 'i';
-        } else if (!isnan(preal)) {
-            w = preal;
-            src = 'r';
-        } else if (!isnan(pload) && !isnan(pnom)) {
-            w = pload * pnom / 100;
-            src = 'l';
-        }
+        w = reading_w(u, pin, preal, pva, pload, pnom, &src);
+        derive_wall(r->ups, r->t);
         if (src == 0) {
             u->etlast = 0;
         } else {
-            if (u->etlast != 0 && u->esrc == src && r->t > u->etlast)
+            if (u->etlast != 0 && (u->esrc == 'i') == (src == 'i') &&
+                r->t > u->etlast)
                 energy_add(u, u->etlast, r->t, u->elast, w, src);
             u->etlast = r->t;
             u->elast = w;
@@ -1975,6 +2248,7 @@ store(gpointer data)
                                        rate);
     }
     /* The last 30 days' energy and cost under it, once there is some */
+    energy_total();
     energy_text(r->ups, energy, sizeof(energy));
     if (*energy != '\0') {
         char *esc = g_markup_escape_text(energy, -1), *full;
@@ -1990,10 +2264,20 @@ store(gpointer data)
     g_idle_add(fit_sidebar, GINT_TO_POINTER(FALSE));
 
     /* The tooltip: the error, which can be long and would widen the sidebar,
-     * or else which device it is.
+     * or else which device it is, and what it draws itself and from where.
      */
-    gtk_widget_set_tooltip_text(u->head, r->err != NULL ? r->err : u->ident);
-    gtk_widget_set_tooltip_text(u->status, r->err != NULL ? r->err : u->ident);
+    g_free(name);
+    if (r->err != NULL)
+        name = g_strdup(r->err);
+    else if (u->idle > 0)
+        name = g_strdup_printf("%s\nidle %g W (config)", u->ident, u->idle);
+    else if (u->tidle != NULL)
+        name = g_strdup_printf("%s\nidle %g W (%s)", u->ident, u->tidle->w,
+                               u->tidle->src);
+    else
+        name = g_strdup(u->ident);
+    gtk_widget_set_tooltip_text(u->head, name);
+    gtk_widget_set_tooltip_text(u->status, name);
     g_free(name);
     g_free(text);
     g_ptr_array_free(r->pairs, TRUE);
@@ -2195,29 +2479,42 @@ series_of(int ups, const char *var)
 
 /* A UPS's average power over the time window, in W at the wall, and its
  * uncertainty.  From input.realpower if the UPS reports it (the wall itself),
- * else ups.realpower (its output) times the overhead for the UPS's own
- * losses (its own, or else the global one), else its load times
- * ups.realpower.nominal, an estimate (*est).  The average is weighted by
- * time, between readings next to each other; gaps (the UPS not answering,
- * nutgraph not running) are left out.  The uncertainty is the standard error
- * of the readings: readings at times that have nothing to do with the load
- * average out the moments between them.
+ * else ups.realpower (its output) times the overhead for the UPS's losses
+ * (its own, or else the global one) plus the UPS's own draw (idle).  Where it
+ * says 0 W but some VA, or has only VA (ups.power), the VA times the power
+ * factor, an estimate (*est); else its load times ups.realpower.nominal, an
+ * estimate too, the same way.  The average is weighted by time, between
+ * readings next to each other; gaps (the UPS not answering, nutgraph not
+ * running) are left out.  The uncertainty is the standard error of the
+ * readings: readings at times that have nothing to do with the load average
+ * out the moments between them.
  */
 static gboolean
 power(int ups, const struct frame *f, double *avg, double *err, gboolean *est)
 {
-    struct series *s, *nom = NULL;
-    double scale, v, w, prev = NAN, e = 0, cover = 0;
+    struct series *s, *nom = NULL, *va;
+    double scale, add, v, w, x, prev = NAN, e = 0, cover = 0;
     double sum = 0, sumsq = 0;
     gint64 t, tprev = 0;
-    guint j;
+    guint j, k;
     int n = 0;
 
     scale = upss[ups].overhead > 0 ? upss[ups].overhead : overhead;
+    add = idle_w(&upss[ups]);
+    va = series_of(ups, "ups.power");
     *est = FALSE;
     if ((s = series_of(ups, "input.realpower")) != NULL) {
         scale = 1;
-    } else if ((s = series_of(ups, "ups.realpower")) == NULL) {
+        add = 0;
+        va = NULL;
+    } else if ((s = series_of(ups, "ups.realpower")) != NULL) {
+        ;                           /* VA where it says 0 W, below */
+    } else if (va != NULL) {
+        s = va;                     /* only VA: times the power factor */
+        va = NULL;
+        scale *= pf_of(&upss[ups]);
+        *est = TRUE;
+    } else {
         s = series_of(ups, "ups.load");
         nom = series_of(ups, "ups.realpower.nominal");
         if (s == NULL || nom == NULL || nom->v->len == 0 ||
@@ -2234,7 +2531,16 @@ power(int ups, const struct frame *f, double *avg, double *err, gboolean *est)
             prev = NAN;
             continue;
         }
-        w = v * scale;
+        if (v == 0 && va != NULL) {
+            /* 0 W but some VA: a load too small for the watt meter */
+            k = first_at(va, t);
+            if (k < va->t->len && g_array_index(va->t, gint64, k) == t &&
+                (x = g_array_index(va->v, double, k)) > 0) {
+                v = x * pf_of(&upss[ups]);
+                *est = TRUE;
+            }
+        }
+        w = v * scale + add;
         if (!isnan(prev)) {
             e += (prev + w) / 2 * (double)(t - tprev);
             cover += (double)(t - tprev);
@@ -2254,6 +2560,24 @@ power(int ups, const struct frame *f, double *avg, double *err, gboolean *est)
     return TRUE;
 }
 
+/* "avg 119 W ± 2 · 2.8 kWh/day · $0.46/day · $13.85/month", "≈ " first for an
+ * estimate.
+ */
+static void
+power_fmt(char *buf, size_t len, double avg, double err, gboolean est)
+{
+    char money[64] = "";
+    const char *cur = currency != NULL ? currency : "$";
+    double kwh = avg * 24 / 1000;
+
+    if (cost > 0)
+        snprintf(money, sizeof(money),
+                 "  \302\267  %s%.2f/day  \302\267  %s%.2f/month", cur,
+                 kwh * cost, cur, kwh * cost * 30.4);
+    snprintf(buf, len, "%savg %.0f W \302\261 %.0f  \302\267  %.1f kWh/day%s",
+             est ? "\342\211\210 " : "", avg, fmax(err, 1), kwh, money);
+}
+
 /* A UPS's average power over the time window, and what it comes to per day,
  * and per day and month at cost per kWh: right-aligned in its title, if
  * there is room after what is already there (endx).
@@ -2262,21 +2586,13 @@ static void
 draw_power(cairo_t *cr, const struct frame *f, int ups, double y, double endx)
 {
     cairo_text_extents_t te;
-    char buf[160], money[64] = "";
-    const char *cur = currency != NULL ? currency : "$";
-    double avg, err, kwh;
+    char buf[160];
+    double avg, err;
     gboolean est;
 
     if (!power(ups, f, &avg, &err, &est))
         return;
-    kwh = avg * 24 / 1000;
-    if (cost > 0)
-        snprintf(money, sizeof(money),
-                 "  \302\267  %s%.2f/day  \302\267  %s%.2f/month", cur,
-                 kwh * cost, cur, kwh * cost * 30.4);
-    snprintf(buf, sizeof(buf),
-             "%savg %.0f W \302\261 %.0f  \302\267  %.1f kWh/day%s",
-             est ? "\342\211\210 " : "", avg, fmax(err, 1), kwh, money);
+    power_fmt(buf, sizeof(buf), avg, err, est);
 
     cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
                            CAIRO_FONT_WEIGHT_NORMAL);
@@ -2844,11 +3160,51 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
 
     f.left = 64;
     f.right = width - 16;
-    top = 4;
-    bottom = height - 28;
-    ph = (bottom - top - ntitles * 22.0 - (ntitles - 1) * GRAPH_GAP) / npanels;
     f.now = g_get_real_time() / G_USEC_PER_SEC;
     f.t0 = f.now - (gint64)window * 60;
+    top = 4;
+
+    /* All the UPSes' power together, in a line of its own above the graphs,
+     * once two or more have some: the averages added up, their errors added
+     * as squares, an estimate if any of them is.  In bold, its figures where
+     * each graph has its own.
+     */
+    {
+        double avg, err, sum = 0, sq = 0;
+        gboolean est, anyest = FALSE;
+        char buf[160], what[32];
+        int n = 0;
+
+        for (u = 0; u < nups; u++)
+            if (power(u, &f, &avg, &err, &est)) {
+                sum += avg;
+                sq += err * err;
+                anyest = anyest || est;
+                n++;
+            }
+        if (n >= 2) {
+            cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                                   CAIRO_FONT_WEIGHT_BOLD);
+            cairo_set_font_size(cr, 12.5);
+            rgb(cr, pal->text);
+            if (n < nups) {         /* only when some are left out */
+                snprintf(what, sizeof(what), "%d of %d UPSes", n, nups);
+                cairo_move_to(cr, f.left, top + 16);
+                cairo_show_text(cr, what);
+            }
+            cairo_set_font_size(cr, 11);
+            power_fmt(buf, sizeof(buf), sum, sqrt(sq), anyest);
+            cairo_text_extents(cr, buf, &te);
+            cairo_move_to(cr, f.right - te.x_advance, top + 16);
+            cairo_show_text(cr, buf);
+            cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                                   CAIRO_FONT_WEIGHT_NORMAL);
+            top += 22 + GRAPH_GAP;
+        }
+    }
+
+    bottom = height - 28;
+    ph = (bottom - top - ntitles * 22.0 - (ntitles - 1) * GRAPH_GAP) / npanels;
     hovering = hover_x >= f.left && hover_x <= f.right;
     f.hover_t = hovering ? f.t0 + (gint64)((hover_x - f.left) /
                                            (f.right - f.left) * (f.now - f.t0)) : f.now;
@@ -3529,6 +3885,12 @@ main(int argc, char *argv[])
         gtk_box_pack_start(GTK_BOX(sect), upss[i].box, FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(list), sect, FALSE, FALSE, 0);
     }
+    /* And under them, all of them together, once two or more have some */
+    totallabel = gtk_label_new(NULL);
+    gtk_label_set_xalign(GTK_LABEL(totallabel), 0);
+    gtk_widget_set_margin_top(totallabel, 12);
+    gtk_widget_set_no_show_all(totallabel, TRUE);
+    gtk_box_pack_start(GTK_BOX(list), totallabel, FALSE, FALSE, 0);
 
     area = gtk_drawing_area_new();
     gtk_widget_add_events(area, GDK_POINTER_MOTION_MASK |
@@ -3554,8 +3916,12 @@ main(int argc, char *argv[])
     g_timeout_add_seconds(1, tick, NULL);
     g_timeout_add_seconds(600, energy_save_all, NULL);
 
-    /* The history of last time, from the files, before the first reading */
+    /* The history of last time, from the files, before the first reading
+     * (which names each UPS's model, so the idle table first)
+     */
+    idle_load();
     for (i = 0; i < nups; i++) {
+        upss[i].tidle = idle_of_ident(upss[i].ident);
         load_history(i);
         energy_load(i);
         default_ticks(i);

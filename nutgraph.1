@@ -205,6 +205,8 @@ month, after
 .Li currency
 .Pq default Li \(Do ;
 without it, the average power and kWh a day.
+With two or more UPSes, a line in bold above the graphs adds them up, with
+their errors added as squares.
 The power is input.realpower if the UPS reports it, the power at the wall;
 else ups.realpower, its output, times
 .Li overhead
@@ -212,8 +214,40 @@ else ups.realpower, its output, times
 for the UPS's own losses, which a power meter at the UPS's plug against
 ups.realpower gives; an
 .Li overhead
-in a UPS's own section overrides it for that UPS; else its load times
-ups.realpower.nominal, marked as an estimate.
+in a UPS's own section overrides it for that UPS.
+Where a UPS says 0 W but some VA (ups.power), a load too small for its
+watt meter, or reports only VA, the VA times
+.Li pf
+.Pq in its section, default 0.5, as for small power supplies
+counts instead; without either, its load times ups.realpower.nominal.
+Both are marked as estimates.
+.Nm
+graphs that power too, as its own variable wall.realpower, in the section
+wall: what the UPS draws at the wall in each reading, from the same source,
+with
+.Li overhead
+and
+.Li idle .
+.Li idle
+in a UPS's section adds what the UPS itself draws, in W, which stays the
+same whatever the load: the power meter at its plug with nothing plugged
+into the UPS, on mains and done charging.
+Without it,
+.Nm
+takes the value for the UPS's model
+.Pq device.model
+from
+.Pa ups-idle.csv ,
+if it is there.
+The wall's power is then ups.realpower times
+.Li overhead ,
+plus
+.Li idle ;
+measure
+.Li idle
+first, then
+.Li overhead
+is what is left over divided by ups.realpower.
 .Li location
 in a UPS's section says where it is, shown after its name in the sidebar;
 without it, the UPS's device.location if its NUT host has one
@@ -250,6 +284,16 @@ the device answering under the UPS's name
 .Pq maker, model and serial number ,
 at the top of each file and whenever it changes.
 Files older than the history kept are deleted.
+.It Pa /usr/local/share/nutgraph/ups-idle.csv
+What UPS models draw themselves at the wall, in W, as lines of the model
+as NUT reports it, the W and the source, for UPSes without an
+.Li idle
+of their own.
+Only verified values: the 0 % load power of an ENERGY STAR listing under
+exactly that model, or a power meter at a UPS with nothing plugged into it.
+The tooltip of a UPS in the sidebar says which
+.Li idle
+it uses and where it comes from.
 .It Pa ~/.local/share/nutgraph/ Ns Ar ups Ns Pa /energy.csv
 The UPS's energy per day, kept for good: a line of the date, the Wh
 .Pq before the overhead ,
@@ -258,6 +302,9 @@ the seconds of readings that day, and where the power came from
 for input.realpower,
 .Li r
 for ups.realpower,
+.Li v
+for its VA times
+.Li pf ,
 .Li l
 for its load times its nominal power).
 The sidebar shows the last 30 days under each UPS: their energy with the
@@ -265,6 +312,8 @@ overhead, its cost with
 .Li cost
 set, and in parentheses how much of the 30 days the readings cover; gaps
 are not counted.
+With two or more UPSes, a line in bold under them adds them up, its
+coverage the least of any of them.
 Written every ten minutes and when
 .Nm
 ends.
