@@ -104,6 +104,10 @@
 
 #define PF_GUESS        0.5             /* a too small load's power factor */
 
+#ifndef PROG_VERSION
+#define PROG_VERSION    "1.0.0"         /* the Makefile adds the git commit */
+#endif
+
 #ifndef DATADIR
 #define DATADIR         "/usr/local/share/nutgraph"     /* ups-idle.csv */
 #endif
@@ -329,9 +333,11 @@ usage(void)
 {
     printf("usage: %s [options] [ups[@host[:port]] ...]\n", progname);
     printf("usage: %s -h\n", progname);
+    printf("usage: %s -V\n", progname);
     printf("-h       print this help list\n");
     printf("-i secs  seconds between readings, or auto (default: auto)\n");
     printf("-k days  days of history kept, 1 to %d (default: %d)\n", KEEPMAX, keep);
+    printf("-V       print version\n");
     printf("-v vars  variables ticked at start (default: ups.realpower,ups.power)\n");
     printf("-w mins  minutes of history shown (default: %d)\n", window);
     printf("\n");
@@ -4133,10 +4139,14 @@ main(int argc, char *argv[])
 
     preset = g_strsplit("ups.realpower,ups.power", ",", -1);
 
-    while ((ch = getopt(argc, argv, ":hi:k:v:w:")) != -1) {
+    while ((ch = getopt(argc, argv, ":hi:k:Vv:w:")) != -1) {
         switch (ch) {
         case 'h':
             usage();
+            exit(0);
+
+        case 'V':
+            printf("%s\n", PROG_VERSION);
             exit(0);
 
         case 'i':

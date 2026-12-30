@@ -16,6 +16,8 @@
 .Op Ar ups Ns Oo @ Ns Ar host Ns Oo : Ns Ar port Oc Oc ...
 .Nm
 .Fl h
+.Nm
+.Fl V
 .Sh DESCRIPTION
 .Nm
 reads the variables of one or more uninterruptible power supplies from
@@ -151,6 +153,8 @@ is one step below a second, or typed in.
 Days of history kept, 1 to 7
 .Pq default 1 .
 The time window offers as many days as are kept.
+.It Fl V
+Print the version, and the git commit it was built from, and exit.
 .It Fl v Ar vars
 Variables ticked at start, separated by commas
 .Pq default Li ups.realpower,ups.power .
