@@ -37,7 +37,8 @@ and times
 .Pq converted to minutes ;
 anything else goes in a last panel.
 A variable has the same color in every UPS's graph.
-The legend shows the latest values, or the values under the pointer.
+The legend shows the latest values, or, with the pointer over a graph, the
+values at its time, marked by a line across all the graphs.
 The Style choice in the sidebar draws the readings as lines from one to
 the next, with a dot on each once they are far enough apart to tell; as
 steps, each reading holding until the next; or as dots alone, nothing
@@ -225,7 +226,13 @@ month, after
 .Pq default Li \(Do ;
 without it, the average power and kWh a day.
 With two or more UPSes, a line in bold above the graphs adds them up, with
-their errors added as squares.
+their errors added as squares, its average named by the window
+.Pq Dq avg 1h = ,
+and on its left their last 30 days added up
+.Pq Dq total 30d = ,
+where there is room: their energy added up, and what it cost.
+With the pointer on either half, a tooltip shows it as a table, a row
+for each UPS in the total and the total.
 The power is input.realpower if the UPS reports it, the power at the wall;
 else ups.realpower, its output, times
 .Li overhead
@@ -239,7 +246,10 @@ watt meter, or reports only VA, the VA times
 .Li pf
 .Pq in its section, default 0.5, as for small power supplies
 counts instead; without either, its load times ups.realpower.nominal.
-Both are marked as estimates.
+Both are marked as estimates: a measured figure follows its label with =
+.Pq Do avg 1h = 980W Dc , Do 30d = 12 kWh Dc ,
+an estimate with \(~~
+.Pq Dq avg \(~~ 120W .
 .Nm
 graphs that power too, as its own variable wall.realpower, in the section
 wall: what the UPS draws at the wall in each reading, from the same source,
@@ -271,14 +281,22 @@ is what is left over divided by ups.realpower.
 in a UPS's section says where it is, shown after its name in the sidebar;
 without it, the UPS's device.location if its NUT host has one
 .Pq Li override.device.location No in Xr ups.conf 5 .
+.Li total=false
+in a UPS's section leaves it out of the totals in the bold line above the
+graphs, its window and its 30 days, for a load that is counted
+already in another: a machine whose BMC reports its power, on an outlet of
+a metered PDU that is in the list as well.
+Its own graph, title line and 30 days stay; the sidebar says
+.Dq not in total
+after its name.
 .Nm
 saves them a second after each change and when its window closes, and
 restores them at the next start.
 The file can be edited while
 .Nm
 runs: before saving, it takes over what was changed by hand (the cost,
-currency, overhead, bands, theme, and each UPS's overhead, idle, pf and
-location) and keeps comments and anything else in the file; a changed UPS
+currency, overhead, bands, theme, and each UPS's overhead, idle, pf, total
+and location) and keeps comments and anything else in the file; a changed UPS
 list or theme takes effect at the next start.
 A UPS list or
 .Fl i ,
@@ -341,8 +359,11 @@ overhead, its cost with
 .Li cost
 set, and in parentheses how much of the 30 days the readings cover; gaps
 are not counted.
-With two or more UPSes, a line in bold under them adds them up, its
-coverage the least of any of them.
+There the line says no more
+.Pq Dq 12 kWh \(pc \(Do1.92 (29.6d) ;
+its tooltip says it in words
+.Pq Dq Last 30 days: 250 Wh used in 2.2 hours of readings, costing \(Do0.04 .
+The bold line above the graphs adds them up.
 Written every ten minutes and when
 .Nm
 ends.

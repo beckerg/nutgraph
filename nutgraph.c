@@ -152,6 +152,7 @@ struct ups {
     double              idle;       /* its own draw at the wall (W), or 0 */
     const struct tidle *tidle;      /* or its model's (ups-idle.csv) */
     double              pf;         /* its VA's power factor, or 0 */
+    gboolean            nototal;    /* left out of the totals (total=false) */
     char               *state;      /* ups.status of its last reading */
     double              load;       /* and its ups.load, battery.runtime */
     double              runtime;    /* (s) and battery.charge, or NAN */
@@ -243,6 +244,30 @@ static gint         interval;               /* seconds, 0 for auto, atomic */
 static int          window = 60;            /* minutes */
 static GHashTable  *colors;                 /* variable -> color + 1 */
 static double       hover_x = -1;
+static double       hover_y = -1;
+static gboolean     hover_on;           /* the pointer is over a graph */
+
+/* Where the last frame drew its graphs (y from, to), so the pointer's time
+ * shows only over one of them, and the totals line's two halves (x, y, w,
+ * h) with their tooltips.
+ */
+#define MAXPANELS       (MAXUPS * 12)
+static double       panel_y[MAXPANELS][2];
+static int          npanel_y;
+static GdkRectangle tip_area[2];        /* 0 the 30 days, 1 the window */
+static char        *tip_text[2];        /* their tables, as markup */
+
+/* A tooltip's table: a title, rows of cells (the first left-aligned, the
+ * others right-aligned, each column as wide as its widest cell), a line of
+ * dashes before row rule (the total), and a footnote.
+ */
+#define TCOLS           5
+struct trow {
+    char        c[TCOLS][32];
+};
+
+static double       pw_avg[MAXUPS];     /* each UPS's power this frame */
+static gboolean     pw_ok[MAXUPS], pw_est[MAXUPS];
 static int          bandpct = 85;      /* outage bands: % of a panel's height */
 static double       cost;              /* price of a kWh, 0 for no costs shown */
 static double       overhead = 1.0;    /* the wall's power over the UPS's output */
@@ -250,7 +275,6 @@ static GHashTable  *idletab;           /* ups-idle.csv: model -> tidle */
 static char        *currency;          /* shown before a cost ("$") */
 static GtkWidget   *area;
 static GtkWidget   *mainwin, *mainpaned, *rangebox, *sidebox;
-static GtkWidget   *totallabel;        /* all the UPSes' last 30 days */
 static gboolean     vflag;                  /* -v given: it beats saved ticks */
 static char        *conf_path;
 static GKeyFile    *conf_base;         /* the config as last read or written */
@@ -328,6 +352,7 @@ static const int    windows[] = { 5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480
 #define NWINDOWS        (sizeof(windows) / sizeof(windows[0]))
 
 static void log_mark(struct ups *u, gint64 t, const char *what, const char *err);
+static void span_words(char *buf, size_t len, int mins);
 static gboolean energy_save_all(gpointer data);
 static gboolean fit_sidebar(gpointer data);
 static struct series *series_of(int ups, const char *var);
@@ -647,8 +672,8 @@ conf_changed(void)
 }
 
 /* A UPS's settings that are only ever set by hand: its overhead, its own
- * draw, its small loads' power factor, its location.  A key that isn't there
- * is unset.
+ * draw, its small loads' power factor, whether it counts in the totals, its
+ * location.  A key that isn't there is unset.
  */
 static void
 ups_hand_conf(GKeyFile *kf, int u)
@@ -663,6 +688,9 @@ ups_hand_conf(GKeyFile *kf, int u)
     upss[u].idle = d > 0 && d <= 1000 ? d : 0;      /* its own draw */
     d = g_key_file_get_double(kf, group, "pf", NULL);
     upss[u].pf = d > 0 && d <= 1 ? d : 0;           /* its small loads' */
+    /* total=false: counted already elsewhere (a machine on a metered PDU) */
+    upss[u].nototal = g_key_file_has_key(kf, group, "total", NULL) &&
+        !g_key_file_get_boolean(kf, group, "total", NULL);
     g_free(upss[u].location);
     upss[u].location = g_key_file_get_string(kf, group, "location", NULL);
     if (upss[u].location != NULL && *g_strstrip(upss[u].location) == '\0') {
@@ -776,8 +804,8 @@ save_conf(void)
 
     for (u = 0; u < nups; u++) {
         static const char *const keys[] = { "open", "folded", "device",
-            "interval", "overhead", "idle", "pf", "location", "ticked",
-            "opened" };
+            "interval", "overhead", "idle", "pf", "total", "location",
+            "ticked", "opened" };
 
         group = g_strdup_printf("ups %s", upss[u].spec);
         for (i = 0; i < G_N_ELEMENTS(keys); i++)
@@ -802,6 +830,8 @@ save_conf(void)
             g_ascii_formatd(num, sizeof(num), "%g", upss[u].pf);
             g_key_file_set_string(kf, group, "pf", num);
         }
+        if (upss[u].nototal)
+            g_key_file_set_boolean(kf, group, "total", FALSE);
         if (upss[u].location != NULL)
             g_key_file_set_string(kf, group, "location", upss[u].location);
         if (upss[u].sections == NULL) {
@@ -877,10 +907,17 @@ static char *
 head_markup(const struct ups *u)
 {
     const char *loc = u->location != NULL ? u->location : u->nutloc;
+    char *head, *all;
 
     if (loc == NULL || *loc == '\0')
-        return g_markup_printf_escaped("<b>%s</b>", u->label);
-    return g_markup_printf_escaped("<b>%s</b> (%s)", u->label, loc);
+        head = g_markup_printf_escaped("<b>%s</b>", u->label);
+    else
+        head = g_markup_printf_escaped("<b>%s</b> (%s)", u->label, loc);
+    if (!u->nototal)
+        return head;
+    all = g_strconcat(head, " <small>not in total</small>", NULL);
+    g_free(head);
+    return all;
 }
 
 /* Line a UPS's readings up under its name, wherever the theme puts the name
@@ -1682,11 +1719,15 @@ energy_sum(int ups, double *wh, double *secs, gboolean *est)
     return *secs > 0;
 }
 
-/* "30 d: 103 kWh · $16.50 (29.6 d)": the energy, its cost, and in
- * parentheses how much of the 30 days the readings cover.
+/* A UPS's last 30 days for the sidebar, "103 kWh · $16.50 (29.6d)" or
+ * "≈ 103 kWh · ...": the energy, its cost, and in parentheses how much of
+ * the 30 days the readings cover.  With span, the totals line's
+ * "30d = 412 kWh · $65.92", without the coverage (the UPSes' differ; the
+ * graphs show it).
  */
 static void
-energy_fmt(char *buf, size_t len, double wh, double secs, gboolean est)
+energy_fmt(char *buf, size_t len, double wh, double secs, gboolean est,
+           gboolean span)
 {
     char money[48] = "", amount[32], cover[24];
     double kwh = wh / 1000;
@@ -1699,11 +1740,15 @@ energy_fmt(char *buf, size_t len, double wh, double secs, gboolean est)
     else
         snprintf(amount, sizeof(amount), "%.*f kWh", kwh < 10 ? 1 : 0, kwh);
     if (secs < 86400)
-        snprintf(cover, sizeof(cover), "%.1f h", secs / 3600);
+        snprintf(cover, sizeof(cover), "%.1fh", secs / 3600);
     else
-        snprintf(cover, sizeof(cover), "%.1f d", secs / 86400);
-    snprintf(buf, len, "30 d: %s%s%s (%s)", est ? "\342\211\210 " : "",
-             amount, money, cover);
+        snprintf(cover, sizeof(cover), "%.1fd", secs / 86400);
+    if (span)                       /* the totals: no coverage, see the graphs */
+        snprintf(buf, len, "30d %s %s%s", est ? "\342\211\210" : "=",
+                 amount, money);
+    else
+        snprintf(buf, len, "%s%s%s (%s)", est ? "\342\211\210 " : "",
+                 amount, money, cover);
 }
 
 /* A UPS's last 30 days for the sidebar, empty if it has none.
@@ -1716,44 +1761,168 @@ energy_text(int ups, char *buf, size_t len)
 
     *buf = '\0';
     if (energy_sum(ups, &wh, &secs, &est))
-        energy_fmt(buf, len, wh, secs, est);
+        energy_fmt(buf, len, wh, secs, est, FALSE);
 }
 
-/* All the UPSes' last 30 days at the bottom of the sidebar, in bold, once
- * two or more have some: their energy added up, and the least any of them
- * covers, so a gap in one doesn't hide.
+/* A UPS's last 30 days in words, for its tooltip: "Last 30 days: 250 Wh
+ * used in 2.2 hours of readings, costing $0.04", "about 250 Wh" for an
+ * estimate.
  */
 static void
-energy_total(void)
+energy_tip(int ups, char *buf, size_t len)
 {
-    double wh, secs, all = 0, least = 0;
-    gboolean est, anyest = FALSE;
-    char buf[128], *text;
+    char money[48] = "", amount[32], cover[32];
+    double wh, secs, kwh;
+    gboolean est;
+
+    *buf = '\0';
+    if (!energy_sum(ups, &wh, &secs, &est))
+        return;
+    kwh = wh / 1000;
+    if (kwh < 1)
+        snprintf(amount, sizeof(amount), "%.0f Wh", wh);
+    else
+        snprintf(amount, sizeof(amount), "%.*f kWh", kwh < 10 ? 1 : 0, kwh);
+    if (secs < 86400)
+        snprintf(cover, sizeof(cover), "%.1f hours", secs / 3600);
+    else
+        snprintf(cover, sizeof(cover), "%.1f days", secs / 86400);
+    if (cost > 0)
+        snprintf(money, sizeof(money), ", costing %s%.2f",
+                 currency != NULL ? currency : "$", kwh * cost);
+    snprintf(buf, len, "Last 30 days: %s%s used in %s of readings%s",
+             est ? "about " : "", amount, cover, money);
+}
+
+/* A tooltip's table as markup, in a fixed-width font: the title centered,
+ * the header, the rows, a line of dashes before row rule, and the footnote
+ * (or NULL).  Free it with g_free().
+ */
+static char *
+table_markup(const char *title, const char *const *head, struct trow *rows,
+             int nrows, int ncols, int rule, const char *foot)
+{
+    GString *out = g_string_new("<tt>");
+    int w[TCOLS] = { 0 }, all = 0, r, c, k;
+    const char *cell;
+    char *esc;
+
+    for (c = 0; c < ncols; c++)
+        w[c] = (int)g_utf8_strlen(head[c], -1);
+    for (r = 0; r < nrows; r++)
+        for (c = 0; c < ncols; c++)
+            w[c] = MAX(w[c], (int)g_utf8_strlen(rows[r].c[c], -1));
+    for (c = 0; c < ncols; c++)
+        all += w[c] + (c > 0 ? 2 : 0);
+
+    /* The title centered over the table */
+    for (k = (all - (int)g_utf8_strlen(title, -1)) / 2; k > 0; k--)
+        g_string_append_c(out, ' ');
+    esc = g_markup_escape_text(title, -1);
+    g_string_append_printf(out, "<b>%s</b>\n", esc);
+    g_free(esc);
+    for (r = -1; r < nrows; r++) {
+        if (r == rule && r > 0) {
+            for (k = 0; k < all; k++)
+                g_string_append_c(out, '-');
+            g_string_append_c(out, '\n');
+        }
+        for (c = 0; c < ncols; c++) {
+            cell = r < 0 ? head[c] : rows[r].c[c];
+            k = w[c] - (int)g_utf8_strlen(cell, -1);
+            if (c > 0)
+                g_string_append(out, "  ");
+            if (c > 0)
+                while (k-- > 0)
+                    g_string_append_c(out, ' ');
+            esc = g_markup_escape_text(cell, -1);
+            g_string_append(out, esc);
+            g_free(esc);
+            if (c == 0)
+                while (k-- > 0)
+                    g_string_append_c(out, ' ');
+        }
+        if (r + 1 < nrows || foot != NULL)
+            g_string_append_c(out, '\n');
+    }
+    if (foot != NULL) {
+        esc = g_markup_escape_text(foot, -1);
+        g_string_append_printf(out, "\n<small>%s</small>", esc);
+        g_free(esc);
+    }
+    g_string_append(out, "</tt>");
+    return g_string_free(out, FALSE);
+}
+
+/* How many UPSes count in the totals: all but those with total=false.
+ */
+static int
+in_total(void)
+{
     int u, n = 0;
 
-    if (totallabel == NULL)
-        return;
+    for (u = 0; u < nups; u++)
+        if (!upss[u].nototal)
+            n++;
+    return n;
+}
+
+/* All the UPSes' last 30 days added up, as energy_fmt's text in buf, and how
+ * many of the UPSes in the total have some (*n) of how many are in it
+ * (*nin), and the same as a table in tip.  Those with total=false are left
+ * out.  FALSE if fewer than two have some.
+ */
+static gboolean
+energy_all(char *buf, size_t len, int *n, int *nin, char **tip)
+{
+    struct trow rows[MAXUPS + 1], *r;
+    double wh, secs, all = 0, least = 0;
+    gboolean est, anyest = FALSE;
+    int u, pass, nr = 0, rule = 0, nc = cost > 0 ? 3 : 2;
+
+    *n = 0;
+    *nin = in_total();
     for (u = 0; u < nups; u++) {
-        if (!energy_sum(u, &wh, &secs, &est))
+        if (upss[u].nototal || !energy_sum(u, &wh, &secs, &est))
             continue;
         all += wh;
-        least = n == 0 ? secs : fmin(least, secs);
+        least = *n == 0 ? secs : fmin(least, secs);
         anyest = anyest || est;
-        n++;
+        (*n)++;
     }
-    if (n < 2) {
-        gtk_widget_hide(totallabel);
-        return;
+    if (*n < 2)
+        return FALSE;
+    energy_fmt(buf, len, all, least, anyest, TRUE);
+
+    /* The same as a table, for its tooltip: each UPS in the total, then the
+     * total
+     */
+    for (pass = 0; pass < 2; pass++) {
+        for (u = 0; u < (pass == 1 ? 1 : nups); u++) {
+            if (pass == 1) {
+                wh = all;
+                est = anyest;
+            } else if (upss[u].nototal || !energy_sum(u, &wh, &secs, &est))
+                continue;
+            r = &rows[nr++];
+            memset(r, 0, sizeof(*r));
+            if (pass == 1) {
+                rule = nr - 1;
+                snprintf(r->c[0], sizeof(r->c[0]), "Total");
+            } else
+                snprintf(r->c[0], sizeof(r->c[0]), "%s", upss[u].label);
+            snprintf(r->c[1], sizeof(r->c[1]), "%s%.1f",
+                     est ? "\342\211\210" : "", wh / 1000);
+            if (cost > 0)
+                snprintf(r->c[2], sizeof(r->c[2]), "%s%.2f",
+                         currency != NULL ? currency : "$",
+                         wh / 1000 * cost);
+        }
     }
-    energy_fmt(buf, sizeof(buf), all, least, anyest);
-    if (n == nups)
-        text = g_markup_printf_escaped("<small><b>all: %s</b></small>", buf);
-    else
-        text = g_markup_printf_escaped("<small><b>%d of %d: %s</b></small>",
-                                       n, nups, buf);
-    gtk_label_set_markup(GTK_LABEL(totallabel), text);
-    gtk_widget_show(totallabel);
-    g_free(text);
+    g_free(*tip);
+    *tip = table_markup("Last 30 days", (const char *[]){ "UPS", "KWH",
+                        "COST" }, rows, nr, nc, rule, NULL);
+    return TRUE;
 }
 
 /* Open today's file for a UPS, if it isn't already: at the first write and
@@ -2391,18 +2560,17 @@ store(gpointer data)
 
         /* In auto, how often this UPS is read, or that it is learning */
         if (g_atomic_int_get(&interval) == 0 && u->learn_end > r->t)
-            snprintf(rate, sizeof(rate), ", learning (%d s)",
+            snprintf(rate, sizeof(rate), ", learning (%ds)",
                      (int)(u->learn_end - r->t));
         else if (g_atomic_int_get(&interval) == 0 && u->learn_end != 0)
             snprintf(rate, sizeof(rate), ", learning...");
         else if (g_atomic_int_get(&interval) == 0)
-            snprintf(rate, sizeof(rate), ", every %d s", u->learned);
+            snprintf(rate, sizeof(rate), ", every %ds", u->learned);
         name = head_markup(u);
         text = g_markup_printf_escaped("<small>read %s%s</small>", when,
                                        rate);
     }
     /* The last 30 days' energy and cost under it, once there is some */
-    energy_total();
     energy_text(r->ups, energy, sizeof(energy));
     if (*energy != '\0') {
         char *esc = g_markup_escape_text(energy, -1), *full;
@@ -2424,12 +2592,20 @@ store(gpointer data)
     if (r->err != NULL)
         name = g_strdup(r->err);
     else if (u->idle > 0)
-        name = g_strdup_printf("%s\nidle %g W (config)", u->ident, u->idle);
+        name = g_strdup_printf("%s\nidle %gW (config)", u->ident, u->idle);
     else if (u->tidle != NULL)
-        name = g_strdup_printf("%s\nidle %g W (%s)", u->ident, u->tidle->w,
+        name = g_strdup_printf("%s\nidle %gW (%s)", u->ident, u->tidle->w,
                                u->tidle->src);
     else
         name = g_strdup(u->ident);
+    if (*energy != '\0') {          /* its last line in words */
+        char tip[160], *full;
+
+        energy_tip(r->ups, tip, sizeof(tip));
+        full = g_strconcat(name, "\n", tip, NULL);
+        g_free(name);
+        name = full;
+    }
     gtk_widget_set_tooltip_text(u->head, name);
     gtk_widget_set_tooltip_text(u->status, name);
     g_free(name);
@@ -2812,9 +2988,9 @@ status_parts(const struct ups *u, char *st, char *vt, char *ld, char *rt,
     if (!isnan(u->runtime)) {
         m = (int)(u->runtime / 60 + 0.5);
         if (m == 0 && u->runtime > 0)
-            snprintf(rt, len, "<1 min");
+            snprintf(rt, len, "<1min");
         else
-            snprintf(rt, len, "%d min", m);
+            snprintf(rt, len, "%dmin", m);
     }
     if (*crit && has_word(s, "OB") && !isnan(u->charge)) {
         snprintf(bt, len, " %.0f%%", u->charge);
@@ -2849,15 +3025,41 @@ struct pline {
 static struct pline plines[MAXUPS + 1];     /* each UPS's, then the total */
 static double       colw[4], colsep;        /* the columns' widths, " · " */
 
+/* A span of minutes as the Range field shows it: "30min", "1h", "2d".
+ */
 static void
-power_cols(struct pline *pl, double avg, double err, gboolean est)
+span_text(char *buf, size_t len, int mins)
+{
+    if (mins < 60 || (mins <= 24 * 60 && mins % 60 != 0))
+        snprintf(buf, len, "%dmin", mins);
+    else if (mins <= 24 * 60 || mins % (24 * 60) != 0)
+        snprintf(buf, len, "%dh", mins / 60);
+    else
+        snprintf(buf, len, "%dd", mins / (24 * 60));
+}
+
+/* A power line's columns: the average with its error, kWh a day, and with
+ * cost= its cost a day and a month.  span, if not NULL, names the window
+ * the average is over ("avg 1h = ..."), for the total's line.
+ */
+static void
+power_cols(struct pline *pl, double avg, double err, gboolean est,
+           const char *span)
 {
     const char *cur = currency != NULL ? currency : "$";
     double kwh = avg * 24 / 1000;
 
     pl->ok = TRUE;
-    snprintf(pl->col[0], sizeof(pl->col[0]), "%savg %.0f W \302\261 %.0f",
-             est ? "\342\211\210 " : "", avg, fmax(err, 1));
+    /* Between the label and the value: = when measured, the roughly sign
+     * when an estimate, as for the 30 days
+     */
+    if (span != NULL)
+        snprintf(pl->col[0], sizeof(pl->col[0]),
+                 "avg %s %s %.0fW \302\261 %.0f", span,
+                 est ? "\342\211\210" : "=", avg, fmax(err, 1));
+    else
+        snprintf(pl->col[0], sizeof(pl->col[0]), "avg %s%.0fW \302\261 %.0f",
+                 est ? "\342\211\210 " : "", avg, fmax(err, 1));
     snprintf(pl->col[1], sizeof(pl->col[1]), "%.1f kWh/day", kwh);
     pl->n = 2;
     if (cost > 0) {
@@ -2869,9 +3071,60 @@ power_cols(struct pline *pl, double avg, double err, gboolean est)
     }
 }
 
+/* The totals line's window half as a table, for its tooltip: each UPS in
+ * the total with its average power, kWh a day and with cost= what that
+ * costs a day and a month, then the total.
+ */
+static void
+power_tip(double sum, gboolean anyest)
+{
+    struct trow rows[MAXUPS + 1], *r;
+    const char *cur = currency != NULL ? currency : "$";
+    char title[40], words[24];
+    double w, kwh;
+    gboolean est;
+    int u, pass, nr = 0, rule = 0, nc = cost > 0 ? 5 : 3;
+
+    for (pass = 0; pass < 2; pass++) {
+        for (u = 0; u < (pass == 1 ? 1 : nups); u++) {
+            if (pass == 1) {
+                w = sum;
+                est = anyest;
+            } else if (upss[u].nototal || !pw_ok[u])
+                continue;
+            else {
+                w = pw_avg[u];
+                est = pw_est[u];
+            }
+            kwh = w * 24 / 1000;
+            r = &rows[nr++];
+            memset(r, 0, sizeof(*r));
+            if (pass == 1) {
+                rule = nr - 1;
+                snprintf(r->c[0], sizeof(r->c[0]), "Total");
+            } else
+                snprintf(r->c[0], sizeof(r->c[0]), "%s", upss[u].label);
+            snprintf(r->c[1], sizeof(r->c[1]), "%s%.0f",
+                     est ? "\342\211\210" : "", w);
+            snprintf(r->c[2], sizeof(r->c[2]), "%.1f", kwh);
+            if (cost > 0) {
+                snprintf(r->c[3], sizeof(r->c[3]), "%s%.2f", cur, kwh * cost);
+                snprintf(r->c[4], sizeof(r->c[4]), "%s%.2f", cur,
+                         kwh * cost * 30.4);
+            }
+        }
+    }
+    span_words(words, sizeof(words), window);
+    snprintf(title, sizeof(title), "Last %s", words);
+    g_free(tip_text[1]);
+    tip_text[1] = table_markup(title, (const char *[]){ "UPS", "AVG W",
+                               "KWH/DAY", "COST/DAY", "COST/MONTH" }, rows,
+                               nr, nc, rule, NULL);
+}
+
 /* Every UPS's power line for this frame, and the total's (plines[MAXUPS]) if
- * two or more have one, and the columns' widths over all of them: the
- * total's in bold.  How many UPSes have one.
+ * two or more that count in it have one, and the columns' widths over all of
+ * them: the total's in bold.  How many UPSes in the total have one.
  */
 static int
 power_layout(cairo_t *cr, const struct frame *f)
@@ -2889,21 +3142,30 @@ power_layout(cairo_t *cr, const struct frame *f)
     cairo_text_extents(cr, "  \302\267  ", &te);
     colsep = te.x_advance;
     for (u = 0; u < nups; u++) {
-        plines[u].ok = FALSE;
+        plines[u].ok = pw_ok[u] = FALSE;
         if (!power(u, f, &avg, &err, &est))
             continue;
-        power_cols(&plines[u], avg, err, est);
+        pw_ok[u] = TRUE;
+        pw_avg[u] = avg;
+        pw_est[u] = est;
+        power_cols(&plines[u], avg, err, est, NULL);
         for (i = 0; i < plines[u].n; i++) {
             cairo_text_extents(cr, plines[u].col[i], &te);
             colw[i] = fmax(colw[i], te.x_advance);
         }
+        if (upss[u].nototal)
+            continue;               /* its own line, but not in the sum */
         sum += avg;
         sq += err * err;
         anyest = anyest || est;
         n++;
     }
     if (n >= 2) {
-        power_cols(&plines[MAXUPS], sum, sqrt(sq), anyest);
+        char span[16];
+
+        span_text(span, sizeof(span), window);
+        power_cols(&plines[MAXUPS], sum, sqrt(sq), anyest, span);
+        power_tip(sum, anyest);
         cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
                                CAIRO_FONT_WEIGHT_BOLD);
         for (i = 0; i < plines[MAXUPS].n; i++) {
@@ -2916,25 +3178,61 @@ power_layout(cairo_t *cr, const struct frame *f)
     return n;
 }
 
-/* Draw a power line at y in the current font and color, each figure at the
- * right of its column, the last column at the right edge; left out if it
- * would run into what is already on the line (up to endx).
+/* A graph drawn from y0 to y1, for the pointer's time over it.
  */
 static void
+panel_seen(double y0, double y1)
+{
+    if (npanel_y < MAXPANELS) {
+        panel_y[npanel_y][0] = y0;
+        panel_y[npanel_y][1] = y1;
+        npanel_y++;
+    }
+}
+
+/* A span of minutes in words: "30 minutes", "1 hour", "2 days".
+ */
+static void
+span_words(char *buf, size_t len, int mins)
+{
+    int n;
+    const char *unit;
+
+    if (mins < 60 || (mins <= 24 * 60 && mins % 60 != 0)) {
+        n = mins;
+        unit = "minute";
+    } else if (mins <= 24 * 60 || mins % (24 * 60) != 0) {
+        n = mins / 60;
+        unit = "hour";
+    } else {
+        n = mins / (24 * 60);
+        unit = "day";
+    }
+    snprintf(buf, len, "%d %s%s", n, unit, n == 1 ? "" : "s");
+}
+
+
+/* Draw a power line at y in the current font and color, each figure at the
+ * right of its column, the last column at the right edge; left out if it
+ * would run into what is already on the line (up to endx).  Where it starts,
+ * or -1 if it was left out.
+ */
+static double
 draw_pline(cairo_t *cr, const struct frame *f, const struct pline *pl,
            double y, double endx)
 {
     cairo_text_extents_t te;
-    double x;
+    double x, x0;
     int i;
 
     if (!pl->ok)
-        return;
+        return -1;
     x = f->right - colsep * (pl->n - 1);
     for (i = 0; i < pl->n; i++)
         x -= colw[i];
     if (x < endx + 24)
-        return;                     /* no room: leave it out */
+        return -1;                  /* no room: leave it out */
+    x0 = x;
     for (i = 0; i < pl->n; i++) {
         if (i > 0) {
             cairo_move_to(cr, x, y);
@@ -2946,6 +3244,7 @@ draw_pline(cairo_t *cr, const struct frame *f, const struct pline *pl,
         cairo_show_text(cr, pl->col[i]);
         x += colw[i];
     }
+    return x0;
 }
 
 /* The statuses' columns, the same on every title line: the status, the
@@ -3221,7 +3520,7 @@ draw_span_info(cairo_t *cr, const struct frame *f, int ups, double top,
     double x;
     guint i;
 
-    if (upss[ups].spans == NULL || hover_x < f->left || hover_x > f->right)
+    if (upss[ups].spans == NULL || !hover_on)
         return;
     for (i = 0; i < upss[ups].spans->len; i++) {
         sp = &g_array_index(upss[ups].spans, struct span, i);
@@ -3701,27 +4000,72 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
 
     /* All the UPSes' power together, in a line of its own above the graphs,
      * once two or more have some: the averages added up, their errors added
-     * as squares, an estimate if any of them is.  In bold, its figures in the
-     * columns of each graph's own.
+     * as squares, an estimate if any of them is.  Those with total=false are
+     * left out.  In bold, its figures in the columns of each graph's own.
+     * On its left, how many of the UPSes it adds up when some have nothing,
+     * and their last 30 days added up; the 30 days give way first where the
+     * line is short.
      */
     {
-        char what[32];
-        int n = power_layout(cr, &f);
+        cairo_text_extents_t te;
+        char what[32] = "", days[128], month[160] = "";
+        double x = f.left, need = 24;
+        int n = power_layout(cr, &f), dn, din, i;
+        double x0;
 
         status_layout(cr, &f);
 
+        tip_area[0].width = tip_area[1].width = 0;
         if (n >= 2) {
+            if (n < in_total())     /* only when some are left out */
+                snprintf(what, sizeof(what), "%d of %d UPSes", n,
+                         in_total());
+            if (energy_all(days, sizeof(days), &dn, &din, &tip_text[0])) {
+                if (dn == din)
+                    snprintf(month, sizeof(month), "total %s", days);
+                else
+                    snprintf(month, sizeof(month), "total, %d of %d, %s",
+                             dn, din, days);
+            }
+            for (i = 0; i < plines[MAXUPS].n; i++)
+                need += colw[i] + (i > 0 ? colsep : 0);
             cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
                                    CAIRO_FONT_WEIGHT_BOLD);
-            cairo_set_font_size(cr, 12.5);
             rgb(cr, pal->text);
-            if (n < nups) {         /* only when some are left out */
-                snprintf(what, sizeof(what), "%d of %d UPSes", n, nups);
-                cairo_move_to(cr, f.left, top + 16);
+            if (*what != '\0') {
+                cairo_set_font_size(cr, 12.5);
+                cairo_move_to(cr, x, top + 16);
                 cairo_show_text(cr, what);
+                cairo_text_extents(cr, what, &te);
+                x += te.x_advance;
             }
             cairo_set_font_size(cr, 11);
-            draw_pline(cr, &f, &plines[MAXUPS], top + 16, f.left);
+            if (*month != '\0') {
+                cairo_text_extents(cr, month, &te);
+                if (*what != '\0')
+                    x += colsep;
+                if (x + te.x_advance + need <= f.right) {
+                    if (*what != '\0') {
+                        cairo_move_to(cr, x - colsep, top + 16);
+                        cairo_show_text(cr, "  \302\267  ");
+                    }
+                    cairo_move_to(cr, x, top + 16);
+                    cairo_show_text(cr, month);
+                    tip_area[0].x = (int)x;
+                    tip_area[0].y = (int)top;
+                    tip_area[0].width = (int)ceil(te.x_advance);
+                    tip_area[0].height = 22;
+                    x += te.x_advance;
+                } else if (*what != '\0')
+                    x -= colsep;    /* no room for the 30 days */
+            }
+            x0 = draw_pline(cr, &f, &plines[MAXUPS], top + 16, x);
+            if (x0 >= 0) {
+                tip_area[1].x = (int)x0;
+                tip_area[1].y = (int)top;
+                tip_area[1].width = (int)ceil(f.right - x0);
+                tip_area[1].height = 22;
+            }
             cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
                                    CAIRO_FONT_WEIGHT_NORMAL);
             top += 22 + GRAPH_GAP;
@@ -3731,7 +4075,15 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
     bottom = height - 28;
     ph = npanels == 0 ? 0 :
         (bottom - top - ntitles * 22.0 - (ntitles - 1) * GRAPH_GAP) / npanels;
-    hovering = hover_x >= f.left && hover_x <= f.right;
+    /* The pointer counts only over a graph, as the last frame drew them, not
+     * over the title lines or between graphs
+     */
+    hovering = FALSE;
+    if (hover_x >= f.left && hover_x <= f.right)
+        for (i = 0; i < (guint)npanel_y && !hovering; i++)
+            hovering = hover_y >= panel_y[i][0] && hover_y < panel_y[i][1];
+    hover_on = hovering;
+    npanel_y = 0;
     f.hover_t = hovering ? f.t0 + (gint64)((hover_x - f.left) /
                                            (f.right - f.left) * (f.now - f.t0)) : f.now;
 
@@ -3866,6 +4218,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
                           py + ph / 2 + 4);
             cairo_show_text(cr, msg);
             py += ph;
+            panel_seen(py - ph, py);
             draw_span_info(cr, &f, u, py - ph, py);
             continue;
         }
@@ -3873,6 +4226,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
         for (g = 0; g < NGROUPS; g++) {
             if (!has[u][g])
                 continue;
+            panel_seen(py, py + ph);
             draw_panel(cr, &f, u, g, py, ph);
             py += ph;
         }
@@ -4001,6 +4355,7 @@ motion(GtkWidget *w, GdkEventMotion *ev, gpointer data)
 {
     (void)data;
     hover_x = ev->x;
+    hover_y = ev->y;
     gtk_widget_queue_draw(w);
     return FALSE;
 }
@@ -4010,8 +4365,33 @@ leave(GtkWidget *w, GdkEventCrossing *ev, gpointer data)
 {
     (void)ev;
     (void)data;
-    hover_x = -1;
+    hover_x = hover_y = -1;
     gtk_widget_queue_draw(w);
+    return FALSE;
+}
+
+/* The tooltips of the totals line's two halves, the 30 days and the window,
+ * in words.
+ */
+static gboolean
+graph_tip(GtkWidget *w, gint x, gint y, gboolean kb, GtkTooltip *tip,
+          gpointer data)
+{
+    GdkRectangle *a;
+    int i;
+
+    (void)w;
+    (void)kb;
+    (void)data;
+    for (i = 0; i < 2; i++) {
+        a = &tip_area[i];
+        if (a->width > 0 && x >= a->x && x < a->x + a->width &&
+            y >= a->y && y < a->y + a->height && tip_text[i] != NULL) {
+            gtk_tooltip_set_markup(tip, tip_text[i]);
+            gtk_tooltip_set_tip_area(tip, a);
+            return TRUE;
+        }
+    }
     return FALSE;
 }
 
@@ -4041,7 +4421,7 @@ tick(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
-/* The interval as text in its box: the seconds and their unit, "2 s", or
+/* The interval as text in its box: the seconds and their unit, "2s", or
  * "auto".
  */
 static gboolean
@@ -4053,7 +4433,7 @@ interval_output(GtkSpinButton *b, gpointer data)
     if (gtk_spin_button_get_value_as_int(b) == 0)
         snprintf(buf, sizeof(buf), "auto");
     else
-        snprintf(buf, sizeof(buf), "%d s", gtk_spin_button_get_value_as_int(b));
+        snprintf(buf, sizeof(buf), "%ds", gtk_spin_button_get_value_as_int(b));
     gtk_entry_set_text(GTK_ENTRY(b), buf);
     return TRUE;
 }
@@ -4396,11 +4776,11 @@ main(int argc, char *argv[])
     /* "Interval", "Range" and "Style" on the left; the controls share one
      * column, so they come out the same width, no wider than the widest needs
      * (not the sidebar's width).  The interval shows its unit in the box
-     * ("2 s").
+     * ("2s").
      */
     gtk_grid_attach(GTK_GRID(grid), side_label("Interval"), 0, 0, 1, 1);
     spin = gtk_spin_button_new_with_range(0, 3600, 1);  /* 0: auto */
-    gtk_spin_button_set_numeric(GTK_SPIN_BUTTON(spin), FALSE);  /* "2 s" */
+    gtk_spin_button_set_numeric(GTK_SPIN_BUTTON(spin), FALSE);  /* "2s" */
     g_signal_connect(spin, "input", G_CALLBACK(interval_input), NULL);
     g_signal_connect(spin, "output", G_CALLBACK(interval_output), NULL);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), interval);
@@ -4413,12 +4793,7 @@ main(int argc, char *argv[])
     /* The windows that fit in the history kept (-k) */
     for (nwin = 0; nwin < NWINDOWS && windows[nwin] <= keep * 24 * 60; nwin++) {
         w = windows[nwin];
-        if (w < 60)
-            snprintf(buf, sizeof(buf), "%u min", w);
-        else if (w <= 24 * 60)
-            snprintf(buf, sizeof(buf), "%u h", w / 60);
-        else
-            snprintf(buf, sizeof(buf), "%u d", w / (24 * 60));
+        span_text(buf, sizeof(buf), (int)w);
         gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(combo), buf);
     }
     for (w = 0; w + 1 < nwin && windows[w] < window; w++)
@@ -4482,12 +4857,6 @@ main(int argc, char *argv[])
         gtk_box_pack_start(GTK_BOX(sect), upss[i].box, FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(list), sect, FALSE, FALSE, 0);
     }
-    /* And under them, all of them together, once two or more have some */
-    totallabel = gtk_label_new(NULL);
-    gtk_label_set_xalign(GTK_LABEL(totallabel), 0);
-    gtk_widget_set_margin_top(totallabel, 12);
-    gtk_widget_set_no_show_all(totallabel, TRUE);
-    gtk_box_pack_start(GTK_BOX(list), totallabel, FALSE, FALSE, 0);
 
     area = gtk_drawing_area_new();
     gtk_widget_add_events(area, GDK_POINTER_MOTION_MASK |
@@ -4496,6 +4865,8 @@ main(int argc, char *argv[])
     g_signal_connect(area, "draw", G_CALLBACK(draw), NULL);
     g_signal_connect(area, "motion-notify-event", G_CALLBACK(motion), NULL);
     g_signal_connect(area, "leave-notify-event", G_CALLBACK(leave), NULL);
+    gtk_widget_set_has_tooltip(area, TRUE);
+    g_signal_connect(area, "query-tooltip", G_CALLBACK(graph_tip), NULL);
     g_signal_connect(area, "scroll-event", G_CALLBACK(wheel), NULL);
     g_signal_connect(area, "button-press-event", G_CALLBACK(clicked), NULL);
     gtk_paned_pack2(GTK_PANED(paned), area, TRUE, FALSE);
