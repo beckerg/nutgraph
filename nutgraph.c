@@ -286,6 +286,7 @@ static struct fstat frames[NFRAMES];
 static int          frame_next;
 static guint        tick_ms;
 static const char  *tick_why = "";
+static gboolean     graphs_shown = TRUE;    /* not all folded away */
 
 static void vlog(int level, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
 
@@ -4346,7 +4347,8 @@ draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
         }
     }
 
-    bottom = height - 28;
+    /* The time axis under the graphs, and with -v a line under it */
+    bottom = height - 28 - (verbose >= 1 ? 14 : 0);
     ph = npanels == 0 ? 0 :
         (bottom - top - ntitles * 22.0 - (ntitles - 1) * GRAPH_GAP) / npanels;
     /* The pointer counts only over a graph, as the last frame drew them, not
@@ -4515,48 +4517,79 @@ draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
         draw_span_info(cr, &f, u, gtop, py);
     }
 
+    graphs_shown = npanels > 0;
     if (npanels == 0)
         return FALSE;               /* all folded: no graphs to time */
 
-    /* Time axis: about six labels, on round local times (whole hours, local
-     * midnight for days); over more than a day, a label at midnight is the
-     * date instead of 00:00
+    /* Time axis: the window's start at its left end and now at its right,
+     * and between them labels on round local times (whole hours, local
+     * midnight for days), on the finest step that gives at most 10 and fits;
+     * over more than a day, a label at midnight is the date instead of 00:00,
+     * and the ends have the date too.  A round label too close to an end's
+     * is left out.
      */
-    tstep = nice_step((double)(f.now - f.t0), 6);
-    if (tstep < 60)
-        tstep = tstep <= 10 ? 10 : tstep <= 30 ? 30 : 60;
-    else if (tstep < 3600)
-        tstep = tstep <= 120 ? 120 : tstep <= 300 ? 300 :
-            tstep <= 600 ? 600 : tstep <= 900 ? 900 : 1800;
-    else
-        tstep = tstep <= 3600 ? 3600 : tstep <= 7200 ? 7200 :
-            tstep <= 10800 ? 10800 : tstep <= 21600 ? 21600 :
-            tstep <= 43200 ? 43200 : 86400;
-    tt = (time_t)f.now;
-    localtime_r(&tt, &tm);
-    off = tm.tm_gmtoff;
-    rgb(cr, pal->dim);
-    for (tick = ceil((f.t0 + off) / tstep) * tstep - off; tick <= f.now;
-        tick += tstep) {
-        tt = (time_t)tick;
+    {
+        static const int steps[] = { 10, 30, 60, 120, 300, 600, 900, 1800,
+            3600, 7200, 10800, 21600, 43200, 86400 };
+        const char *endfmt;
+        double span = f.now - f.t0, lw, l0, l1;
+        int k, most;
+
+        cairo_text_extents(cr, span > 86400 ? "Dec 29" : "00:00", &te);
+        most = (int)MIN(10, (f.right - f.left) / (te.x_advance + 24));
+        for (k = 0; k + 1 < (int)G_N_ELEMENTS(steps) &&
+             span / steps[k] > MAX(most, 1); k++)
+            ;
+        tstep = steps[k];
+        endfmt = span > 86400 ? "%b %e %H:%M" : tstep < 60 ? "%T" : "%H:%M";
+
+        /* The two ends: the start left-aligned, now right-aligned */
+        rgb(cr, pal->dim);
+        tt = (time_t)f.t0;
         localtime_r(&tt, &tm);
-        if (f.now - f.t0 > 86400 && tm.tm_hour == 0 && tm.tm_min == 0)
-            strftime(tbuf, sizeof(tbuf), "%b %e", &tm);
-        else
-            strftime(tbuf, sizeof(tbuf), tstep < 60 ? "%T" : "%H:%M", &tm);
-        x = f.left + (tick - f.t0) / (double)(f.now - f.t0) *
-            (f.right - f.left);
+        strftime(tbuf, sizeof(tbuf), endfmt, &tm);
         cairo_text_extents(cr, tbuf, &te);
-        cairo_move_to(cr, x - te.x_advance / 2, bottom + 18);
+        cairo_move_to(cr, f.left, bottom + 18);
         cairo_show_text(cr, tbuf);
+        l0 = f.left + te.x_advance + 12;            /* round labels from */
+        tt = (time_t)f.now;
+        localtime_r(&tt, &tm);
+        strftime(tbuf, sizeof(tbuf), endfmt, &tm);
+        cairo_text_extents(cr, tbuf, &te);
+        cairo_move_to(cr, f.right - te.x_advance, bottom + 18);
+        cairo_show_text(cr, tbuf);
+        l1 = f.right - te.x_advance - 12;           /* to */
+
+        off = tm.tm_gmtoff;
+        for (tick = ceil((f.t0 + off) / tstep) * tstep - off; tick <= f.now;
+            tick += tstep) {
+            tt = (time_t)tick;
+            localtime_r(&tt, &tm);
+            if (span > 86400 && tm.tm_hour == 0 && tm.tm_min == 0)
+                strftime(tbuf, sizeof(tbuf), "%b %e", &tm);
+            else
+                strftime(tbuf, sizeof(tbuf), tstep < 60 ? "%T" : "%H:%M",
+                         &tm);
+            x = f.left + (tick - f.t0) / span * (f.right - f.left);
+            cairo_text_extents(cr, tbuf, &te);
+            lw = te.x_advance;
+            if (x - lw / 2 < l0 || x + lw / 2 > l1)
+                continue;           /* too close to an end's label */
+            cairo_move_to(cr, x - lw / 2, bottom + 18);
+            cairo_show_text(cr, tbuf);
+        }
     }
 
-    /* The pointer's time */
+    /* The pointer's time: a line over each graph's panels (not across the
+     * title lines and the gaps between graphs), and the time under the axis
+     */
     if (hovering) {
         rgba(cr, pal->pointer);
         cairo_set_line_width(cr, 1);
-        cairo_move_to(cr, round(hover_x) + 0.5, top);
-        cairo_line_to(cr, round(hover_x) + 0.5, bottom);
+        for (i = 0; i < (guint)npanel_y; i++) {
+            cairo_move_to(cr, round(hover_x) + 0.5, panel_y[i][0]);
+            cairo_line_to(cr, round(hover_x) + 0.5, panel_y[i][1]);
+        }
         cairo_stroke(cr);
         tt = (time_t)f.hover_t;
         localtime_r(&tt, &tm);
@@ -4573,17 +4606,18 @@ draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
     return FALSE;
 }
 
-/* -v: in the bottom left corner, how nutgraph is doing: frames a second and
- * the milliseconds a frame takes, the timer for redrawing as time passes
- * (and what it waits for), its wake-ups a second and CPU, and the readings
- * it holds
+/* -v: under the time axis, centered under the graphs, how nutgraph is doing:
+ * frames a second and the milliseconds a frame takes, the timer for
+ * redrawing as time passes (and what it waits for), its wake-ups a second
+ * and CPU, and the readings it holds
  */
 static void
-draw_stats(cairo_t *cr, double height)
+draw_stats(cairo_t *cr, double width, double height)
 {
+    cairo_text_extents_t te;
     struct series *s;
     double fps, ms, wake, cpu;
-    char line[160], w[24], c[24], d[24];
+    char line[160], w[24], c[24], d[24], t[32];
     guint i, points = 0;
 
     frame_stats(&fps, &ms, &wake, &cpu);
@@ -4594,28 +4628,37 @@ draw_stats(cairo_t *cr, double height)
     snprintf(d, sizeof(d), isnan(ms) ? "-" : "%.1fms", ms);
     snprintf(w, sizeof(w), isnan(wake) ? "-" : "%.1f/s", wake);
     snprintf(c, sizeof(c), isnan(cpu) ? "-" : "%.2f%%", cpu);
+    if (tick_ms == 0)
+        snprintf(t, sizeof(t), "none");
+    else
+        snprintf(t, sizeof(t), "%.2fs %s", tick_ms / 1000.0, tick_why);
     snprintf(line, sizeof(line), "%.1f fps \302\267 draw %s \302\267 timer "
-             "%.2fs%s%s \302\267 wake-ups %s \302\267 cpu %s \302\267 "
-             "%u readings", fps, d, tick_ms / 1000.0, *tick_why ? " " : "",
-             tick_why, w, c, points);
+             "%s \302\267 wake-ups %s \302\267 cpu %s \302\267 %u readings",
+             fps, d, t, w, c, points);
     cairo_select_font_face(cr, "DejaVu Sans Mono", CAIRO_FONT_SLANT_NORMAL,
                            CAIRO_FONT_WEIGHT_NORMAL);
-    cairo_set_font_size(cr, 10);
+    cairo_set_font_size(cr, 11);
     rgb(cr, pal->dim);
-    cairo_move_to(cr, 4, height - 4);
+    cairo_text_extents(cr, line, &te);
+    cairo_move_to(cr, MAX((64 + width - 16 - te.x_advance) / 2, 4),
+                  height - 6);
     cairo_show_text(cr, line);
 }
 
-/* A frame: the graphs, timed for -v, and with -v the statistics over them */
+/* A frame: the graphs, timed for -v, and with -v the statistics under them */
 static gboolean
 draw(GtkWidget *w, cairo_t *cr, gpointer data)
 {
     struct fstat *f = frame_begin();
+    gboolean shown = graphs_shown;
 
     draw_graphs(w, cr, data);
+    if (graphs_shown != shown)
+        tick_plan();                /* folded away or back: an axis or not */
     f->took = MAX(g_get_monotonic_time() - f->t, 1);
     if (verbose >= 1)
-        draw_stats(cr, gtk_widget_get_allocated_height(w));
+        draw_stats(cr, gtk_widget_get_allocated_width(w),
+                   gtk_widget_get_allocated_height(w));
     vlog(3, "frame drawn in %.1f ms", f->took / 1000.0);
     return FALSE;
 }
@@ -4729,8 +4772,10 @@ graph_tip(GtkWidget *w, gint x, gint y, gboolean kb, GtkTooltip *tip,
  * column (at 1 hour over 1100 pixels, every 3.3 s; at 5 minutes, every
  * 0.27 s, so it scrolls smoothly), or, while a UPS isn't answering or its
  * status is critical, when that turns light or back (seconds 1 and 2 of
- * every five).  Planned again after each firing, a new reading, a new Range
- * and a resize; a new reading, the pointer and the controls ask for a
+ * every five).  With every graph folded away there is no axis to move: only
+ * a blink sets it, and with nothing blinking there is no timer.  Planned
+ * again after each firing, a new reading, a new Range, a resize, and a graph
+ * folded or unfolded; a new reading, the pointer and the controls ask for a
  * redraw themselves.
  */
 static guint        tick_id;
@@ -4748,8 +4793,13 @@ tick_plan(void)
 
     if (tick_id != 0)
         g_source_remove(tick_id);
-    next = (gint64)((floor(now / col) + 1) * col);
-    tick_why = "(axis)";
+    tick_id = 0;
+    next = G_MAXINT64;
+    tick_why = "(none)";
+    if (graphs_shown) {
+        next = (gint64)((floor(now / col) + 1) * col);
+        tick_why = "(axis)";
+    }
     for (u = 0; u < nups; u++)
         blink = blink || (!upss[u].nocrit &&
                            (upss[u].down != 0 || status_crit(&upss[u])));
@@ -4760,6 +4810,11 @@ tick_plan(void)
             next = s * G_USEC_PER_SEC;
             tick_why = "(blink)";
         }
+    }
+    if (next == G_MAXINT64) {
+        tick_ms = 0;                /* nothing changes by itself */
+        vlog(3, "no redraw timer: every graph folded, nothing blinking");
+        return;
     }
     tick_ms = (guint)MAX((next - now) / 1000 + 1, 1);
     tick_id = g_timeout_add(tick_ms, tick, NULL);
@@ -5011,27 +5066,81 @@ icon_dirs(void)
  */
 static GtkCssProvider *arrow_css;
 
-/* An icon's file in the icon theme as a URI, or NULL */
+/* An icon's file in the icon theme, or NULL */
 static char *
 arrow_file(GtkIconTheme *it, const char *name)
 {
     GtkIconInfo *info;
     const char *file;
-    char *uri = NULL;
+    char *path = NULL;
 
     if ((info = gtk_icon_theme_lookup_icon(it, name, 16, 0)) == NULL)
         return NULL;
     if ((file = gtk_icon_info_get_filename(info)) != NULL)
-        uri = g_filename_to_uri(file, NULL, NULL);
+        path = g_strdup(file);
     g_object_unref(info);
-    return uri;
+    return path;
+}
+
+/* How many columns of an icon, drawn 16 pixels wide, are empty on its left:
+ * a closed expander's arrow starts that far right of the expander's edge
+ */
+static int
+arrow_blank(const char *file)
+{
+    GdkPixbuf *pb;
+    const guchar *px;
+    int x, y, w, h, stride, n = 0;
+
+    pb = gdk_pixbuf_new_from_file_at_size(file, 16, 16, NULL);
+    if (pb == NULL || !gdk_pixbuf_get_has_alpha(pb) ||
+        gdk_pixbuf_get_n_channels(pb) != 4) {
+        if (pb != NULL)
+            g_object_unref(pb);
+        return 0;
+    }
+    w = gdk_pixbuf_get_width(pb);
+    h = gdk_pixbuf_get_height(pb);
+    stride = gdk_pixbuf_get_rowstride(pb);
+    px = gdk_pixbuf_read_pixels(pb);
+    for (x = 0; x < w; x++) {
+        for (y = 0; y < h; y++)
+            if (px[y * stride + x * 4 + 3] > 0)
+                break;
+        if (y < h)
+            break;
+        n++;
+    }
+    g_object_unref(pb);
+    return n < w ? n : 0;
+}
+
+/* The sidebar's edges: 8 pixels around it (10 on the right, where the
+ * controls' own edges and shadows end a little short of the divider), but
+ * the UPSes start arrow_shift further left and the controls as far right,
+ * so the closed arrows line up with the Interval, Range and Style labels.
+ */
+static int          arrow_shift;
+static GtkWidget   *sidegrid;
+
+static void
+sidebar_margins(void)
+{
+    if (sidebox == NULL)
+        return;
+    gtk_widget_set_margin_top(sidebox, 8);
+    gtk_widget_set_margin_bottom(sidebox, 8);
+    gtk_widget_set_margin_end(sidebox, 10);
+    gtk_widget_set_margin_start(sidebox, 8 - arrow_shift);
+    if (sidegrid != NULL)
+        gtk_widget_set_margin_start(sidegrid, arrow_shift);
 }
 
 static void
 arrows_load(GtkIconTheme *it, gpointer data)
 {
     GdkScreen *screen = gdk_screen_get_default();
-    char *end, *down, *css;
+    char *end, *down, *css, *eu, *du;
 
     (void)data;
     if (arrow_css != NULL) {
@@ -5039,25 +5148,35 @@ arrows_load(GtkIconTheme *it, gpointer data)
             GTK_STYLE_PROVIDER(arrow_css));
         g_clear_object(&arrow_css);
     }
+    arrow_shift = 0;
     end = arrow_file(it, "pan-end-symbolic");
     down = arrow_file(it, "pan-down-symbolic");
-    if (end != NULL && down != NULL) {
+    if (end != NULL && down != NULL &&
+        (eu = g_filename_to_uri(end, NULL, NULL)) != NULL) {
+        du = g_filename_to_uri(down, NULL, NULL);
         css = g_strdup_printf("expander arrow { -gtk-icon-source: "
                               "-gtk-recolor(url(\"%s\")); }\n"
                               "expander arrow:checked, combobox arrow { "
                               "-gtk-icon-source: "
-                              "-gtk-recolor(url(\"%s\")); }\n", end, down);
+                              "-gtk-recolor(url(\"%s\")); }\n", eu,
+                              du != NULL ? du : eu);
+        g_free(eu);
+        g_free(du);
+        arrow_shift = MIN(arrow_blank(end), 8);
         arrow_css = gtk_css_provider_new();
         if (gtk_css_provider_load_from_data(arrow_css, css, -1, NULL))
             gtk_style_context_add_provider_for_screen(screen,
                 GTK_STYLE_PROVIDER(arrow_css),
                 GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-        else
+        else {
             g_clear_object(&arrow_css);
+            arrow_shift = 0;
+        }
         g_free(css);
     }
     g_free(end);
     g_free(down);
+    sidebar_margins();
 }
 
 static void
@@ -5246,14 +5365,10 @@ main(int argc, char *argv[])
 
     side = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     sidebox = side;
-    /* 8 pixels around it; 10 on the right, where the controls' own edges and
-     * shadows end a little short of the divider and would look closer to it
-     */
-    gtk_container_set_border_width(GTK_CONTAINER(side), 8);
-    gtk_widget_set_margin_end(side, 2);
     gtk_paned_pack1(GTK_PANED(paned), side, FALSE, FALSE);
 
-    grid = gtk_grid_new();
+    sidegrid = grid = gtk_grid_new();
+    sidebar_margins();              /* the arrows under the labels */
     gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
     gtk_grid_set_column_spacing(GTK_GRID(grid), 6);
     /* "Interval", "Range" and "Style" on the left; the controls share one
@@ -5316,8 +5431,11 @@ main(int argc, char *argv[])
          * the readings are a label of their own under it, lined up with the
          * name, and the categories come after them, shown while open.
          */
+        /* 12 pixels between UPSes (10 and the list's 2), and over the first
+         * as many (6 and the sidebar's 6 under the controls)
+         */
         sect = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-        gtk_widget_set_margin_top(sect, i > 0 ? 10 : 0);
+        gtk_widget_set_margin_top(sect, i > 0 ? 10 : 6);
         upss[i].head = gtk_label_new(NULL);
         gtk_label_set_xalign(GTK_LABEL(upss[i].head), 0);
         name = head_markup(&upss[i]);
