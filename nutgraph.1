@@ -207,7 +207,6 @@ Some settings are only there:
 .Li bands ,
 how much of a graph's height its outage bands fill, centered, in percent
 .Pq 10 to 100, default 85 ;
-and
 .Li theme ,
 .Cm auto
 .Pq the default ,
@@ -221,7 +220,17 @@ the graphs are drawn dark when the GTK theme is, and otherwise
 or
 .Cm dark
 sets them, and asks GTK for the theme's dark variant or not for the rest of
-the window.
+the window;
+and
+.Li arrows ,
+.Cm cached
+.Pq the default
+or
+.Cm theme :
+the arrows in the sidebar from the icon theme's files, looked up once and
+again when the icon theme changes, or as the theme has them, which GTK 3
+looks up again each time it draws them (and every few seconds checks all
+its icon directories for changes).
 With
 .Li cost ,
 the price of a kWh, each graph's title shows the UPS's average power over
@@ -300,9 +309,9 @@ restores them at the next start.
 The file can be edited while
 .Nm
 runs: before saving, it takes over what was changed by hand (the cost,
-currency, overhead, bands, theme, and each UPS's overhead, idle, pf, total
-and location) and keeps comments and anything else in the file; a changed UPS
-list or theme takes effect at the next start.
+currency, overhead, bands, theme, arrows, and each UPS's overhead, idle, pf,
+total and location) and keeps comments and anything else in the file; a
+changed UPS list, theme or arrows takes effect at the next start.
 A UPS list or
 .Fl i ,
 .Fl k ,

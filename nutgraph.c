@@ -364,6 +364,7 @@ static const struct colors dark = {
 #define NCOLORS (sizeof(light.lines) / sizeof(light.lines[0]))
 
 static char        *theme;                  /* "auto", "light" or "dark" */
+static gboolean     theme_arrows;           /* arrows=theme: the theme's */
 static const struct colors *pal = &light;  /* the set in use (set on a theme change) */
 
 /* How a series is drawn, by its name in the config and its label */
@@ -734,8 +735,8 @@ ups_hand_conf(GKeyFile *kf, int u)
 }
 
 /* The config was edited by hand while nutgraph ran: take over what is only
- * ever set by hand (the cost, currency, overhead, bands, theme, and each
- * UPS's own), so saving doesn't undo it; keep a changed UPS list for the next
+ * ever set by hand (the cost, currency, overhead, bands, theme, arrows, and
+ * each UPS's own), so saving doesn't undo it; keep a changed UPS list for the next
  * start; and keep the file's comments and anything nutgraph doesn't know.
  */
 static void
@@ -771,6 +772,10 @@ conf_reread(void)
             str : NULL;
         if (theme == NULL)
             g_free(str);
+    }
+    if ((str = g_key_file_get_string(kf, "nutgraph", "arrows", NULL)) != NULL) {
+        theme_arrows = strcmp(str, "theme") == 0;   /* the next start, too */
+        g_free(str);
     }
     for (u = 0; u < nups; u++)
         ups_hand_conf(kf, u);
@@ -813,6 +818,8 @@ save_conf(void)
     g_key_file_set_string(kf, "nutgraph", "style", styles[style]);
     g_key_file_set_string(kf, "nutgraph", "theme",
                           theme != NULL ? theme : "auto");
+    g_key_file_set_string(kf, "nutgraph", "arrows",
+                          theme_arrows ? "theme" : "cached");
     g_key_file_set_integer(kf, "nutgraph", "bands", bandpct);
     g_ascii_formatd(num, sizeof(num), "%g", cost); /* not 1.0800000000000001 */
     g_key_file_set_string(kf, "nutgraph", "cost", num);
@@ -1101,6 +1108,10 @@ load_conf(gboolean iflag, gboolean kflag, gboolean wflag)
             theme = str;
         else
             g_free(str);
+    }
+    if ((str = g_key_file_get_string(kf, "nutgraph", "arrows", NULL)) != NULL) {
+        theme_arrows = strcmp(str, "theme") == 0;
+        g_free(str);
     }
     if ((str = g_key_file_get_string(kf, "nutgraph", "style", NULL)) != NULL) {
         for (v = 0; v < NSTYLES; v++)
@@ -4742,6 +4753,77 @@ icon_dirs(void)
     g_strfreev(path);
 }
 
+/* The sidebar's arrows (each UPS's expander, the Range field's) from the
+ * icon theme's files, looked up once rather than each time GTK draws them:
+ * GTK 3 looks a theme's arrow up again on every draw, the sidebar is drawn
+ * after every reading, and a lookup more than 5 seconds after the last one
+ * stats every icon theme directory.  A recolored url() is loaded once per
+ * style and drawn from memory.  Looked up again when the icon theme changes;
+ * left to the theme where an arrow isn't found, and with arrows=theme in the
+ * config.
+ */
+static GtkCssProvider *arrow_css;
+
+/* An icon's file in the icon theme as a URI, or NULL */
+static char *
+arrow_file(GtkIconTheme *it, const char *name)
+{
+    GtkIconInfo *info;
+    const char *file;
+    char *uri = NULL;
+
+    if ((info = gtk_icon_theme_lookup_icon(it, name, 16, 0)) == NULL)
+        return NULL;
+    if ((file = gtk_icon_info_get_filename(info)) != NULL)
+        uri = g_filename_to_uri(file, NULL, NULL);
+    g_object_unref(info);
+    return uri;
+}
+
+static void
+arrows_load(GtkIconTheme *it, gpointer data)
+{
+    GdkScreen *screen = gdk_screen_get_default();
+    char *end, *down, *css;
+
+    (void)data;
+    if (arrow_css != NULL) {
+        gtk_style_context_remove_provider_for_screen(screen,
+            GTK_STYLE_PROVIDER(arrow_css));
+        g_clear_object(&arrow_css);
+    }
+    end = arrow_file(it, "pan-end-symbolic");
+    down = arrow_file(it, "pan-down-symbolic");
+    if (end != NULL && down != NULL) {
+        css = g_strdup_printf("expander arrow { -gtk-icon-source: "
+                              "-gtk-recolor(url(\"%s\")); }\n"
+                              "expander arrow:checked, combobox arrow { "
+                              "-gtk-icon-source: "
+                              "-gtk-recolor(url(\"%s\")); }\n", end, down);
+        arrow_css = gtk_css_provider_new();
+        if (gtk_css_provider_load_from_data(arrow_css, css, -1, NULL))
+            gtk_style_context_add_provider_for_screen(screen,
+                GTK_STYLE_PROVIDER(arrow_css),
+                GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+        else
+            g_clear_object(&arrow_css);
+        g_free(css);
+    }
+    g_free(end);
+    g_free(down);
+}
+
+static void
+arrows_setup(void)
+{
+    GtkIconTheme *it = gtk_icon_theme_get_default();
+
+    if (theme_arrows)
+        return;
+    arrows_load(it, NULL);
+    g_signal_connect(it, "changed", G_CALLBACK(arrows_load), NULL);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -4839,6 +4921,7 @@ main(int argc, char *argv[])
     icon_dirs();
     series = g_ptr_array_new();
     kf = load_conf(iflag, kflag, wflag);
+    arrows_setup();
 
     /* A theme set in the config: GTK's dark variant for the sidebar too, if
      * the GTK theme has one
