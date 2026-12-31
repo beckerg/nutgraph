@@ -9,10 +9,10 @@
 .Nd graph the readings of NUT UPSes live
 .Sh SYNOPSIS
 .Nm
-.Op Fl F
 .Op Fl i Ar secs
 .Op Fl k Ar days
-.Op Fl v Ar var Ns Op , Ns Ar var ...
+.Op Fl o Ar var Ns Op , Ns Ar var ...
+.Op Fl v
 .Op Fl w Ar mins
 .Op Ar ups Ns Oo @ Ns Ar host Ns Oo : Ns Ar port Oc Oc ...
 .Nm
@@ -134,11 +134,7 @@ marks the change.
 A variable the UPS stops reporting gets a gap too, and a dash in the legend.
 .Pp
 The options are as follows:
-.Bl -tag -width "-v vars"
-.It Fl F
-Show, in the bottom left corner of the graphs, how many frames a second
-they are drawn at, over the last five seconds, and the timer last set for
-redrawing as time passes: for debugging.
+.Bl -tag -width "-o vars"
 .It Fl h
 Print the usage and exit.
 .It Fl i Ar secs
@@ -159,14 +155,33 @@ is one step below a second, or typed in.
 Days of history kept, 1 to 7
 .Pq default 1 .
 The time window offers as many days as are kept.
-.It Fl V
-Print the version, and the git commit it was built from, and exit.
-.It Fl v Ar vars
+.It Fl o Ar vars
 Variables ticked at start, separated by commas
 .Pq default Li ups.realpower,ups.power .
 A UPS that reports neither gets
 .Li ups.load
 ticked instead.
+.It Fl V
+Print the version, and the git commit it was built from, and exit.
+.It Fl v
+More verbose, for debugging; given again, more so.
+With
+.Fl v
+the bottom left corner of the graphs shows how
+.Nm
+is doing: the frames a second and the milliseconds a frame takes, over the
+last five seconds; the timer for redrawing as time passes, and whether it
+waits for the time axis or a blink; and over the last minute its wake-ups
+a second
+.Pq voluntary context switches
+and its CPU, in percent of one core; and the readings it holds.
+With
+.Fl vv
+it logs to standard error as well: each reading, with how long it took, a
+UPS not answering, an interval learned, the settings read again and the
+state saved; with
+.Fl vvv
+also each frame and each timer, and each change of a UPS's interval.
 .It Fl w Ar mins
 Minutes of history shown
 .Pq default 60 .
@@ -188,7 +203,8 @@ With no
 .Ar ups
 given,
 .Nm
-graphs the UPSes it graphed last time, or, the first time, every UPS that
+graphs the UPSes in its settings, else those from the last run, or, the
+first time, every UPS that
 .Xr upsd 8
 on localhost knows.
 .Pp
@@ -199,11 +215,20 @@ to the front, and its arguments are ignored.
 .Sh FILES
 .Bl -tag -width Ds
 .It Pa ~/.config/nutgraph/nutgraph.conf
-The UPSes, the variables ticked, the sections open, the interval, the
-history kept, the time window, the style, the window's size and position (the
-position only if it is still on a monitor), and the device each UPS was
-last seen to be and the interval it learned.
-Some settings are only there:
+The settings, which only you write
+.Pq or under Ev XDG_CONFIG_HOME :
+.Nm
+reads them at the start and takes a change to them over while it runs, but
+never writes the file.
+In its
+.Li [nutgraph]
+section:
+.Li ups ,
+the UPSes, separated by semicolons
+.Pq default: those from the last run, or all on localhost ;
+.Li keep ,
+the days of history kept
+.Pq 1 to 7, default 1 ;
 .Li bands ,
 how much of a graph's height its outage bands fill, centered, in percent
 .Pq 10 to 100, default 85 ;
@@ -310,23 +335,35 @@ stays as it is and
 shows in dim red, without blinking, and a critical status of its shows
 the same way; for a device whose power is switched off on purpose, a lab
 machine at night.
-.Nm
-saves them a second after each change and when its window closes, and
-restores them at the next start.
-The file can be edited while
-.Nm
-runs: before saving, it takes over what was changed by hand (the cost,
-currency, overhead, bands, theme, arrows, keep, and each UPS's overhead, idle,
-pf, total, critical and location) and keeps comments and anything else in
-the file; a changed UPS list, theme, arrows or keep takes effect at the next
-start.
+A change to the file takes effect at once, but for the UPS list, theme,
+arrows and keep, which count from the next start.
 A UPS list or
+.Fl k
+on the command line overrides the settings'.
+.It Pa ~/.local/state/nutgraph/state
+What
+.Nm
+remembers itself, which you need not touch
+.Pq or under Ev XDG_STATE_HOME :
+the interval, the time window, the style, the window's size and position
+(the position only if it is still on a monitor), the UPSes from the last run,
+and for each UPS the variables ticked, the sections open, the device it
+was last seen to be and the interval it learned.
+Written a second after each change and when
+.Nm
+ends, so a crash loses at most the last second.
 .Fl i ,
-.Fl k ,
-.Fl v
+.Fl o
 or
 .Fl w
-on the command line overrides the saved values.
+on the command line overrides it.
+An older
+.Nm
+kept all this in
+.Pa nutgraph.conf ;
+the first start of a newer one moves it here, drops the settings the older
+one wrote there at their defaults, and keeps the old file as
+.Pa nutgraph.conf.pre-state .
 .It Pa ~/.local/share/nutgraph/ Ns Ar ups Ns Pa / Ns Ar YYYY-MM-DD Ns Pa .csv
 The readings of a UPS on a day.
 A header line names the variables

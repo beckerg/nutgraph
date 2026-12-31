@@ -25,8 +25,9 @@
 
 /* This tool graphs the variables of one or more NUT UPSes live, in an X window.
  *
- * With no ups given it graphs the UPSes of last time (see below), or, the
- * first time, every UPS that upsd on localhost knows.  Each reading asks upsd
+ * With no ups given it graphs the UPSes in its settings, else those from the
+ * last run (see below), or, the first time, every UPS that upsd on localhost
+ * knows.  Each reading asks upsd
  * for all of a UPS's variables (LIST VAR), so a variable ticked later shows
  * its history from the start.  The readings are kept for a day (-k: up to a
  * week), in memory and in a CSV file per UPS and day under
@@ -62,21 +63,26 @@
  * dashed orange line marks the change; a variable the UPS stops reporting
  * gets a gap too.
  *
- * The UPSes, the variables ticked, the sections open, the interval, the
- * history kept, the time window, the style, the window's size and position,
- * and the device each UPS was last seen to be are saved in
- * ~/.config/nutgraph/nutgraph.conf a second after each change and on closing,
- * and come back at the next start (the position only if it is still on a
- * monitor); a UPS list or -i, -k, -v or -w on the command line beats the saved
- * ones.  A UPS starts folded unless it was left open.
+ * The settings, which only you write, are in ~/.config/nutgraph/nutgraph.conf;
+ * a change to them is taken over while nutgraph runs.  What nutgraph
+ * remembers itself (the variables ticked, the sections open, the interval,
+ * the time window, the style, the window's size and position, the UPSes from
+ * the last run, and the device each UPS was last seen to be) is in
+ * ~/.local/state/nutgraph/state, written a second after each change and on
+ * closing, and comes back at the next start (the position only if it is still
+ * on a monitor); a UPS list or -i, -k, -o or -w on the command line beats
+ * them.  A UPS starts folded unless it was left open.
  */
 #include <sys/types.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 
 #include <ctype.h>
 #include <err.h>
 #include <math.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -234,13 +240,14 @@ struct reading {
     char       *serial; /* device.serial, or ups.serial */
     char       *location; /* device.location */
     char       *status;   /* ups.status */
+    gint64      took;     /* microseconds the reading took, for -vv */
 };
 
 static struct ups   upss[MAXUPS];
 static int          nups;
 static GPtrArray   *series;                 /* struct series, main thread */
 static const char  *progname;
-static char       **preset;                 /* -v */
+static char       **preset;                 /* -o */
 static gint         interval;               /* seconds, 0 for auto, atomic */
 static int          window = 60;            /* minutes */
 static GHashTable  *colors;                 /* variable -> color + 1 */
@@ -257,32 +264,107 @@ static double       panel_y[MAXPANELS][2];
 static int          npanel_y;
 static GdkRectangle tip_area[2];        /* 0 the 30 days, 1 the window */
 
-/* For -F: when the last frames were drawn (microseconds, a ring), and the
- * timer last set for redrawing as time passes
+/* -v: statistics in the bottom left corner of the graphs; -vv: what happens
+ * (readings, learning, saves) on stderr too; -vvv: each frame and each
+ * timer as well.
+ */
+static int          verbose;
+
+/* For -v: the last frames drawn, a ring: when (microseconds), how long the
+ * drawing took, and the process's voluntary context switches (its sleeps,
+ * so its wake-ups) and CPU time then; and the timer last set for redrawing
+ * as time passes, and why
  */
 #define NFRAMES         256
-static gint64       frame_t[NFRAMES];
+struct fstat {
+    gint64      t;
+    gint64      took;
+    long        csw;
+    gint64      cpu;
+};
+static struct fstat frames[NFRAMES];
 static int          frame_next;
 static guint        tick_ms;
+static const char  *tick_why = "";
 
+static void vlog(int level, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
+
+/* A line on stderr from -vv on (level 2) or -vvv (3), after the time */
 static void
-frame_seen(void)
+vlog(int level, const char *fmt, ...)
 {
-    frame_t[frame_next] = g_get_monotonic_time();
-    frame_next = (frame_next + 1) % NFRAMES;
+    struct tm tm;
+    time_t t;
+    gint64 now;
+    va_list ap;
+
+    if (verbose < level)
+        return;
+    now = g_get_real_time();
+    t = (time_t)(now / G_USEC_PER_SEC);
+    localtime_r(&t, &tm);
+    fprintf(stderr, "%02d:%02d:%02d.%03d ", tm.tm_hour, tm.tm_min, tm.tm_sec,
+            (int)(now % G_USEC_PER_SEC / 1000));
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
 }
 
-/* The frames a second over the last five seconds */
-static double
-frame_rate(void)
+/* A frame begins: note when, and the wake-ups and CPU time so far */
+static struct fstat *
+frame_begin(void)
 {
-    gint64 since = g_get_monotonic_time() - 5 * G_USEC_PER_SEC;
-    int i, n = 0;
+    struct fstat *f = &frames[frame_next];
+    struct rusage ru;
 
-    for (i = 0; i < NFRAMES; i++)
-        if (frame_t[i] != 0 && frame_t[i] >= since)
+    frame_next = (frame_next + 1) % NFRAMES;
+    f->t = g_get_monotonic_time();
+    f->took = 0;
+    getrusage(RUSAGE_SELF, &ru);
+    f->csw = ru.ru_nvcsw;
+    f->cpu = (gint64)(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) *
+        G_USEC_PER_SEC + ru.ru_utime.tv_usec + ru.ru_stime.tv_usec;
+    return f;
+}
+
+/* Frames a second and the milliseconds a frame took, over the last five
+ * seconds' frames; wake-ups a second and CPU in percent of one core, over
+ * the last minute's, since at a long Range frames come seldom (NAN when
+ * there are too few frames to tell)
+ */
+static void
+frame_stats(double *fps, double *ms, double *wake, double *cpu)
+{
+    gint64 now = g_get_monotonic_time(), since = now - 5 * G_USEC_PER_SEC;
+    const struct fstat *f, *newest = NULL, *oldest = NULL;
+    double took = 0, dt;
+    int i, n = 0, nf = 0;
+
+    for (i = 0; i < NFRAMES; i++) {
+        f = &frames[i];
+        if (f->t == 0 || f->t < now - 60 * G_USEC_PER_SEC)
+            continue;
+        if (newest == NULL || f->t > newest->t)
+            newest = f;
+        if (oldest == NULL || f->t < oldest->t)
+            oldest = f;
+        if (f->t < since)
+            continue;
+        nf++;
+        if (f->took > 0) {
+            took += f->took;
             n++;
-    return n / 5.0;
+        }
+    }
+    *fps = nf / 5.0;
+    *ms = n > 0 ? took / n / 1000 : NAN;
+    *wake = *cpu = NAN;
+    if (newest != NULL && oldest != NULL &&
+        (dt = (double)(newest->t - oldest->t)) > G_USEC_PER_SEC) {
+        *wake = (newest->csw - oldest->csw) / (dt / G_USEC_PER_SEC);
+        *cpu = (newest->cpu - oldest->cpu) / dt * 100;
+    }
 }
 static char        *tip_text[2];        /* their tables, as markup */
 
@@ -304,15 +386,13 @@ static GHashTable  *idletab;           /* ups-idle.csv: model -> tidle */
 static char        *currency;          /* shown before a cost ("$") */
 static GtkWidget   *area;
 static GtkWidget   *mainwin, *mainpaned, *rangebox, *sidebox;
-static gboolean     vflag;                  /* -v given: it beats saved ticks */
-static gboolean     fflag;                  /* -F: show the frames per second */
-static char        *conf_path;
-static GKeyFile    *conf_base;         /* the config as last read or written */
-static struct stat  conf_st;           /* and its file then */
-static gboolean     conf_st_ok;
-static gboolean     ups_kept;          /* the UPS list was edited by hand */
+static gboolean     oflag;                  /* -o given: it beats saved ticks */
+static char        *conf_path;         /* the settings, only set by hand */
+static char        *state_path;        /* what nutgraph remembers itself */
+static GFileMonitor *conf_mon;         /* tells of a change to the settings */
+static guint        conf_pending;      /* reading them again, soon */
+static gboolean     ups_args;          /* the UPSes from the command line */
 static int          keep = 1;               /* -k: days of history kept */
-static int          keep_conf;              /* and the keep= to save */
 static gint64       history = 24 * 60 * 60; /* seconds of readings kept */
 static guint        save_pending;
 
@@ -399,16 +479,17 @@ usage(void)
     printf("usage: %s [options] [ups[@host[:port]] ...]\n", progname);
     printf("usage: %s -h\n", progname);
     printf("usage: %s -V\n", progname);
-    printf("-F       show the frames per second and the redraw timer\n");
     printf("-h       print this help list\n");
     printf("-i secs  seconds between readings, or auto (default: auto)\n");
     printf("-k days  days of history kept, 1 to %d (default: %d)\n", KEEPMAX, keep);
+    printf("-o vars  variables ticked at start (default: ups.realpower,ups.power)\n");
     printf("-V       print version\n");
-    printf("-v vars  variables ticked at start (default: ups.realpower,ups.power)\n");
+    printf("-v       verbose: statistics on the graphs; -vv, -vvv: logs on stderr\n");
     printf("-w mins  minutes of history shown (default: %d)\n", window);
     printf("\n");
     printf("ups  a UPS name as upsd knows it, optionally @host and :port\n");
-    printf("     (default: the UPSes of last time, or all on localhost)\n");
+    printf("     (default: the settings' list, the UPSes from the last run, or all\n");
+    printf("     on localhost)\n");
 }
 
 /* The unit a variable is drawn in, from its name: NUT has no unit field.
@@ -676,40 +757,23 @@ member(char **list, const char *s)
 static gboolean
 want(int ups, const char *var)
 {
-    if (!vflag && upss[ups].ticked != NULL)
+    if (!oflag && upss[ups].ticked != NULL)
         return member(upss[ups].ticked, var);
     return member(preset, var);
 }
 
-/* The defaults, in ~/.config/nutgraph/nutgraph.conf */
-
-/* Note the config file as nutgraph read or wrote it, to tell a later change
- * by hand.
+/* The settings are in ~/.config/nutgraph/nutgraph.conf, which only you
+ * write; nutgraph reads it at the start, takes a change to it over while it
+ * runs, and never writes it (but once, to move its own state out of an
+ * older one).  What nutgraph remembers itself (the window, the interval, the
+ * Range and Style, the UPSes from the last run, and each UPS's ticks, open
+ * sections, device and learned interval) is in ~/.local/state/nutgraph/state,
+ * rewritten a second after a change and at the end.
  */
-static void
-conf_mark(void)
-{
-    conf_st_ok = conf_path != NULL && stat(conf_path, &conf_st) == 0;
-}
 
-/* Whether the config file changed since nutgraph last read or wrote it.
- */
-static gboolean
-conf_changed(void)
-{
-    struct stat st;
-
-    if (conf_path == NULL || stat(conf_path, &st) != 0)
-        return FALSE;
-    return !conf_st_ok || st.st_ino != conf_st.st_ino ||
-        st.st_size != conf_st.st_size ||
-        st.st_mtim.tv_sec != conf_st.st_mtim.tv_sec ||
-        st.st_mtim.tv_nsec != conf_st.st_mtim.tv_nsec;
-}
-
-/* A UPS's settings that are only ever set by hand: its overhead, its own
- * draw, its small loads' power factor, whether it counts in the totals,
- * whether it is critical, its location.  A key that isn't there is unset.
+/* A UPS's settings: its overhead, its own draw, its small loads' power
+ * factor, whether it counts in the totals, whether it is critical, its
+ * location.  A key that isn't there (or no settings at all) is unset.
  */
 static void
 ups_hand_conf(GKeyFile *kf, int u)
@@ -717,6 +781,12 @@ ups_hand_conf(GKeyFile *kf, int u)
     char *group;
     double d;
 
+    upss[u].overhead = upss[u].idle = upss[u].pf = 0;
+    upss[u].nototal = upss[u].nocrit = FALSE;
+    g_free(upss[u].location);
+    upss[u].location = NULL;
+    if (kf == NULL)
+        return;
     group = g_strdup_printf("ups %s", upss[u].spec);
     d = g_key_file_get_double(kf, group, "overhead", NULL);
     upss[u].overhead = d >= 1 && d <= 2 ? d : 0;    /* its own, measured */
@@ -732,7 +802,6 @@ ups_hand_conf(GKeyFile *kf, int u)
      */
     upss[u].nocrit = g_key_file_has_key(kf, group, "critical", NULL) &&
         !g_key_file_get_boolean(kf, group, "critical", NULL);
-    g_free(upss[u].location);
     upss[u].location = g_key_file_get_string(kf, group, "location", NULL);
     if (upss[u].location != NULL && *g_strstrip(upss[u].location) == '\0') {
         g_free(upss[u].location);
@@ -741,69 +810,288 @@ ups_hand_conf(GKeyFile *kf, int u)
     g_free(group);
 }
 
-/* The config was edited by hand while nutgraph ran: take over what is only
- * ever set by hand (the cost, currency, overhead, bands, theme, arrows, the
- * days of history kept, and each UPS's own), so saving doesn't undo it;
- * keep a changed UPS list for the next start; and keep the file's comments
- * and anything nutgraph doesn't know.
+/* The settings that take effect at once, from kf (NULL for none): the cost,
+ * the currency, the overhead, the outage bands, and each UPS's own.
  */
 static void
-conf_reread(void)
+conf_apply(GKeyFile *kf)
 {
-    GKeyFile *kf;
-    char **specs, *str;
     double d;
     int u, v;
 
+    cost = 0;
+    overhead = 1.0;
+    bandpct = 85;
+    g_free(currency);
+    currency = NULL;
+    if (kf != NULL) {
+        if ((d = g_key_file_get_double(kf, "nutgraph", "cost", NULL)) > 0)
+            cost = d;
+        if ((d = g_key_file_get_double(kf, "nutgraph", "overhead",
+            NULL)) >= 1 && d <= 2)
+            overhead = d;
+        if ((v = g_key_file_get_integer(kf, "nutgraph", "bands",
+            NULL)) >= 10 && v <= 100)
+            bandpct = v;
+        currency = g_key_file_get_string(kf, "nutgraph", "currency", NULL);
+    }
+    for (u = 0; u < nups; u++)
+        ups_hand_conf(kf, u);
+}
+
+/* Read the settings.  -k beats keep=; theme=, arrows= and keep= count from
+ * the start.  The UPS list in them is for main() to look at.  NULL if there
+ * are none.
+ */
+static GKeyFile *
+conf_load(gboolean kflag)
+{
+    GKeyFile *kf;
+    char *str;
+    int v;
+
+    conf_path = g_build_filename(g_get_user_config_dir(), "nutgraph",
+                                 "nutgraph.conf", NULL);
     kf = g_key_file_new();
     if (!g_key_file_load_from_file(kf, conf_path, G_KEY_FILE_KEEP_COMMENTS,
         NULL)) {
         g_key_file_free(kf);
-        return;
+        conf_apply(NULL);
+        return NULL;
     }
-    if (conf_base != NULL)
-        g_key_file_free(conf_base);
-    conf_base = kf;
-
-    d = g_key_file_get_double(kf, "nutgraph", "cost", NULL);
-    cost = d > 0 ? d : 0;
-    d = g_key_file_get_double(kf, "nutgraph", "overhead", NULL);
-    overhead = d >= 1 && d <= 2 ? d : 1.0;
-    g_free(currency);
-    currency = g_key_file_get_string(kf, "nutgraph", "currency", NULL);
-    if ((v = g_key_file_get_integer(kf, "nutgraph", "bands", NULL)) >= 10 &&
-        v <= 100)
-        bandpct = v;
+    if (!kflag && (v = g_key_file_get_integer(kf, "nutgraph", "keep",
+        NULL)) >= 1 && v <= KEEPMAX)
+        keep = v;
     if ((str = g_key_file_get_string(kf, "nutgraph", "theme", NULL)) != NULL) {
-        g_free(theme);              /* takes effect at the next start */
-        theme = strcmp(str, "light") == 0 || strcmp(str, "dark") == 0 ?
-            str : NULL;
-        if (theme == NULL)
+        if (strcmp(str, "light") == 0 || strcmp(str, "dark") == 0)
+            theme = str;
+        else
             g_free(str);
     }
     if ((str = g_key_file_get_string(kf, "nutgraph", "arrows", NULL)) != NULL) {
-        theme_arrows = strcmp(str, "theme") == 0;   /* the next start, too */
+        theme_arrows = strcmp(str, "theme") == 0;
         g_free(str);
     }
-    if ((v = g_key_file_get_integer(kf, "nutgraph", "keep", NULL)) >= 1 &&
-        v <= KEEPMAX)
-        keep_conf = v;              /* the history kept: the next start */
-    for (u = 0; u < nups; u++)
-        ups_hand_conf(kf, u);
-
-    specs = g_key_file_get_string_list(kf, "nutgraph", "ups", NULL, NULL);
-    ups_kept = specs != NULL && (int)g_strv_length(specs) != nups;
-    for (u = 0; !ups_kept && specs != NULL && u < nups; u++)
-        ups_kept = strcmp(specs[u], upss[u].spec) != 0;
-    g_strfreev(specs);
-    if (ups_kept)
-        warnx("%s: the UPS list changed; it takes effect at the next start",
-              conf_path);
-    gtk_widget_queue_draw(area);
+    conf_apply(kf);
+    return kf;
 }
 
+/* The settings changed while nutgraph runs: take over what takes effect at
+ * once; a new UPS list, theme, arrows or keep counts from the next start.
+ */
+static gboolean
+conf_reload(gpointer data)
+{
+    GKeyFile *kf;
+    char **specs;
+    gboolean same;
+    int u;
+
+    (void)data;
+    conf_pending = 0;
+    kf = g_key_file_new();
+    if (!g_key_file_load_from_file(kf, conf_path, G_KEY_FILE_NONE, NULL)) {
+        g_key_file_free(kf);
+        kf = NULL;                  /* gone: no settings */
+    }
+    vlog(2, "settings read again: %s", kf != NULL ? conf_path : "none");
+    conf_apply(kf);
+    if (kf != NULL && !ups_args) {
+        specs = g_key_file_get_string_list(kf, "nutgraph", "ups", NULL, NULL);
+        same = specs == NULL || (int)g_strv_length(specs) == nups;
+        for (u = 0; same && specs != NULL && u < nups; u++)
+            same = strcmp(specs[u], upss[u].spec) == 0;
+        g_strfreev(specs);
+        if (!same)
+            warnx("%s: the UPS list changed; it takes effect at the next "
+                  "start", conf_path);
+    }
+    if (kf != NULL)
+        g_key_file_free(kf);
+    gtk_widget_queue_draw(area);
+    return G_SOURCE_REMOVE;
+}
+
+/* The settings file changed (or came, or went): read it again a moment
+ * later, once an editor is done with it.
+ */
 static void
-save_conf(void)
+conf_event(GFileMonitor *m, GFile *f, GFile *other, GFileMonitorEvent ev,
+           gpointer data)
+{
+    (void)m;
+    (void)f;
+    (void)other;
+    (void)data;
+    if (ev == G_FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED ||
+        ev == G_FILE_MONITOR_EVENT_PRE_UNMOUNT ||
+        ev == G_FILE_MONITOR_EVENT_UNMOUNTED)
+        return;
+    if (conf_pending != 0)
+        g_source_remove(conf_pending);
+    conf_pending = g_timeout_add(300, conf_reload, NULL);
+}
+
+/* Watch the settings file, so a change to it is taken over at once */
+static void
+conf_watch(void)
+{
+    GFile *f = g_file_new_for_path(conf_path);
+
+    conf_mon = g_file_monitor_file(f, G_FILE_MONITOR_WATCH_MOVES, NULL, NULL);
+    g_object_unref(f);
+    if (conf_mon != NULL)
+        g_signal_connect(conf_mon, "changed", G_CALLBACK(conf_event), NULL);
+}
+
+/* Older nutgraphs kept their own state in the settings file: move it to the
+ * state file, once, when there is no state file yet, and drop the settings
+ * they wrote there at their defaults (theme=auto, bands=85, and the like),
+ * keeping the old file as nutgraph.conf.pre-state.
+ */
+static void
+state_migrate(GKeyFile *conf)
+{
+    static const char *const mine[] = { "interval", "window", "style",
+        "width", "height", "x", "y" };
+    static const char *const ups_mine[] = { "open", "folded", "device",
+        "interval", "ticked", "opened" };
+    static const char *const defaults[][2] = { { "theme", "auto" },
+        { "arrows", "cached" }, { "arrows", "builtin" }, { "bands", "85" },
+        { "overhead", "1" }, { "currency", "$" }, { "keep", "1" },
+        { "cost", "0" } };
+    GKeyFile *st;
+    GError *error = NULL;
+    char **groups, **keys, *val, *old, *dir, *text;
+    gsize len;
+    guint g, i;
+    gboolean moved = FALSE;
+
+    if (conf == NULL || g_file_test(state_path, G_FILE_TEST_EXISTS))
+        return;
+    st = g_key_file_new();
+    for (i = 0; i < G_N_ELEMENTS(mine); i++)
+        if ((val = g_key_file_get_value(conf, "nutgraph", mine[i],
+            NULL)) != NULL) {
+            g_key_file_set_value(st, "nutgraph", mine[i], val);
+            g_key_file_remove_key(conf, "nutgraph", mine[i], NULL);
+            g_free(val);
+            moved = TRUE;
+        }
+    groups = g_key_file_get_groups(conf, NULL);
+    for (g = 0; groups[g] != NULL; g++) {
+        if (strncmp(groups[g], "ups ", 4) != 0)
+            continue;
+        for (i = 0; i < G_N_ELEMENTS(ups_mine); i++)
+            if ((val = g_key_file_get_value(conf, groups[g], ups_mine[i],
+                NULL)) != NULL) {
+                g_key_file_set_value(st, groups[g], ups_mine[i], val);
+                g_key_file_remove_key(conf, groups[g], ups_mine[i], NULL);
+                g_free(val);
+                moved = TRUE;
+            }
+        keys = g_key_file_get_keys(conf, groups[g], NULL, NULL);
+        if (keys != NULL && keys[0] == NULL)
+            g_key_file_remove_group(conf, groups[g], NULL);
+        g_strfreev(keys);
+    }
+    g_strfreev(groups);
+    if (!moved) {
+        g_key_file_free(st);
+        return;
+    }
+    for (i = 0; i < G_N_ELEMENTS(defaults); i++)
+        if ((val = g_key_file_get_value(conf, "nutgraph", defaults[i][0],
+            NULL)) != NULL) {
+            if (strcmp(val, defaults[i][1]) == 0)
+                g_key_file_remove_key(conf, "nutgraph", defaults[i][0], NULL);
+            g_free(val);
+        }
+
+    /* The old file kept, the state written, then the settings without it */
+    old = g_strconcat(conf_path, ".pre-state", NULL);
+    if (!g_file_test(old, G_FILE_TEST_EXISTS) &&
+        g_file_get_contents(conf_path, &text, &len, NULL)) {
+        g_file_set_contents(old, text, (gssize)len, NULL);
+        g_free(text);
+    }
+    dir = g_path_get_dirname(state_path);
+    g_mkdir_with_parents(dir, 0755);
+    g_free(dir);
+    if (!g_key_file_save_to_file(st, state_path, &error)) {
+        warnx("%s: %s", state_path, error->message);
+        g_clear_error(&error);
+    } else if (!g_key_file_save_to_file(conf, conf_path, &error)) {
+        warnx("%s: %s", conf_path, error->message);
+        g_clear_error(&error);
+    } else
+        warnx("moved nutgraph's own state from %s to %s (the old file is "
+              "%s)", conf_path, state_path, old);
+    g_free(old);
+    g_key_file_free(st);
+}
+
+/* Read the state from the last run, after moving it out of an older settings
+ * file.  -i and -w beat its interval and window.  NULL if there is none.
+ */
+static GKeyFile *
+state_load(GKeyFile *conf, gboolean iflag, gboolean wflag)
+{
+    GKeyFile *kf;
+    char *str;
+    int v;
+
+    state_path = g_build_filename(g_get_user_state_dir(), "nutgraph",
+                                  "state", NULL);
+    state_migrate(conf);
+    kf = g_key_file_new();
+    if (!g_key_file_load_from_file(kf, state_path, G_KEY_FILE_NONE, NULL)) {
+        g_key_file_free(kf);
+        return NULL;
+    }
+    if (!iflag && (v = g_key_file_get_integer(kf, "nutgraph", "interval",
+        NULL)) >= 0 && v <= 3600)
+        interval = v;               /* 0 (or none saved): auto */
+    if (!wflag && (v = g_key_file_get_integer(kf, "nutgraph", "window",
+        NULL)) >= 1 && v <= 7 * 24 * 60)
+        window = v;
+    if ((str = g_key_file_get_string(kf, "nutgraph", "style", NULL)) != NULL) {
+        for (v = 0; v < NSTYLES; v++)
+            if (strcmp(str, styles[v]) == 0)
+                style = v;
+        g_free(str);
+    }
+    return kf;
+}
+
+/* A UPS's state from the last run: what was ticked and open, the device it was,
+ * and the interval it learned.
+ */
+static void
+ups_state(GKeyFile *kf, int u)
+{
+    char *group;
+    int v;
+
+    if (kf == NULL)
+        return;
+    group = g_strdup_printf("ups %s", upss[u].spec);
+    upss[u].ticked = g_key_file_get_string_list(kf, group, "ticked", NULL,
+                                                NULL);
+    upss[u].opened = g_key_file_get_string_list(kf, group, "opened", NULL,
+                                                NULL);
+    upss[u].open = g_key_file_get_boolean(kf, group, "open", NULL);
+    upss[u].folded = g_key_file_get_boolean(kf, group, "folded", NULL);
+    upss[u].ident = g_key_file_get_string(kf, group, "device", NULL);
+    v = g_key_file_get_integer(kf, group, "interval", NULL);
+    if (v >= 1 && v <= 3600)
+        upss[u].learned = v;        /* learned in auto */
+    g_free(group);
+}
+
+/* Write the state, all of it, a new file in place of the old */
+static void
+save_state(void)
 {
     GKeyFile *kf;
     GPtrArray *ticked, *opened, *specs;
@@ -811,34 +1099,16 @@ save_conf(void)
     struct series *s;
     gpointer cat, box;
     GError *error = NULL;
-    char *dir, *group, num[32];
+    char *dir, *group;
     gint width, height, x, y;
     guint i;
     int u;
 
-    /* Start from the file as it is, edited by hand or not */
-    if (conf_changed())
-        conf_reread();
-    if (conf_base == NULL)
-        conf_base = g_key_file_new();
-    kf = conf_base;
+    kf = g_key_file_new();
     g_key_file_set_integer(kf, "nutgraph", "interval",
                            g_atomic_int_get(&interval));
-    g_key_file_set_integer(kf, "nutgraph", "keep",
-                           keep_conf > 0 ? keep_conf : keep);
     g_key_file_set_integer(kf, "nutgraph", "window", window);
     g_key_file_set_string(kf, "nutgraph", "style", styles[style]);
-    g_key_file_set_string(kf, "nutgraph", "theme",
-                          theme != NULL ? theme : "auto");
-    g_key_file_set_string(kf, "nutgraph", "arrows",
-                          theme_arrows ? "theme" : "cached");
-    g_key_file_set_integer(kf, "nutgraph", "bands", bandpct);
-    g_ascii_formatd(num, sizeof(num), "%g", cost); /* not 1.0800000000000001 */
-    g_key_file_set_string(kf, "nutgraph", "cost", num);
-    g_ascii_formatd(num, sizeof(num), "%g", overhead);
-    g_key_file_set_string(kf, "nutgraph", "overhead", num);
-    g_key_file_set_string(kf, "nutgraph", "currency",
-                          currency != NULL ? currency : "$");
     gtk_window_get_size(GTK_WINDOW(mainwin), &width, &height);
     g_key_file_set_integer(kf, "nutgraph", "width", width);
     g_key_file_set_integer(kf, "nutgraph", "height", height);
@@ -848,20 +1118,12 @@ save_conf(void)
     specs = g_ptr_array_new();
     for (u = 0; u < nups; u++)
         g_ptr_array_add(specs, upss[u].spec);
-    if (!ups_kept)
-        g_key_file_set_string_list(kf, "nutgraph", "ups",
-                                   (const char * const *)specs->pdata,
-                                   specs->len);
+    g_key_file_set_string_list(kf, "nutgraph", "ups",
+                               (const char * const *)specs->pdata, specs->len);
     g_ptr_array_free(specs, TRUE);
 
     for (u = 0; u < nups; u++) {
-        static const char *const keys[] = { "open", "folded", "device",
-            "interval", "overhead", "idle", "pf", "total", "critical",
-            "location", "ticked", "opened" };
-
         group = g_strdup_printf("ups %s", upss[u].spec);
-        for (i = 0; i < G_N_ELEMENTS(keys); i++)
-            g_key_file_remove_key(kf, group, keys[i], NULL);  /* set anew */
         g_key_file_set_boolean(kf, group, "open",
                                gtk_expander_get_expanded(GTK_EXPANDER(upss[u].exp)));
         if (upss[u].folded)
@@ -870,24 +1132,6 @@ save_conf(void)
             g_key_file_set_string(kf, group, "device", upss[u].ident);
         if (upss[u].learned > 0)
             g_key_file_set_integer(kf, group, "interval", upss[u].learned);
-        if (upss[u].overhead > 0) {
-            g_ascii_formatd(num, sizeof(num), "%g", upss[u].overhead);
-            g_key_file_set_string(kf, group, "overhead", num);
-        }
-        if (upss[u].idle > 0) {
-            g_ascii_formatd(num, sizeof(num), "%g", upss[u].idle);
-            g_key_file_set_string(kf, group, "idle", num);
-        }
-        if (upss[u].pf > 0) {
-            g_ascii_formatd(num, sizeof(num), "%g", upss[u].pf);
-            g_key_file_set_string(kf, group, "pf", num);
-        }
-        if (upss[u].nototal)
-            g_key_file_set_boolean(kf, group, "total", FALSE);
-        if (upss[u].nocrit)
-            g_key_file_set_boolean(kf, group, "critical", FALSE);
-        if (upss[u].location != NULL)
-            g_key_file_set_string(kf, group, "location", upss[u].location);
         if (upss[u].sections == NULL) {
             /* No reading yet: keep what was saved
              */
@@ -924,14 +1168,15 @@ save_conf(void)
         g_free(group);
     }
 
-    dir = g_path_get_dirname(conf_path);
+    dir = g_path_get_dirname(state_path);
     g_mkdir_with_parents(dir, 0755);
     g_free(dir);
-    if (!g_key_file_save_to_file(kf, conf_path, &error)) {
-        warnx("%s: %s", conf_path, error->message);
+    if (!g_key_file_save_to_file(kf, state_path, &error)) {
+        warnx("%s: %s", state_path, error->message);
         g_error_free(error);
-    }
-    conf_mark();
+    } else
+        vlog(2, "state saved: %s", state_path);
+    g_key_file_free(kf);
 }
 
 static gboolean
@@ -939,7 +1184,7 @@ save_now(gpointer data)
 {
     (void)data;
     save_pending = 0;
-    save_conf();
+    save_state();
     return G_SOURCE_REMOVE;
 }
 
@@ -1025,7 +1270,7 @@ closing(GtkWidget *w, GdkEvent *ev, gpointer data)
         g_source_remove(save_pending);
         save_pending = 0;
     }
-    save_conf();                        /* the window's final size too */
+    save_state();                       /* the window's final size too */
 
     energy_save_all(NULL);          /* the energy log too */
 
@@ -1086,87 +1331,6 @@ on_screen(int x, int y)
     }
 
     return FALSE;
-}
-
-/* Read the saved defaults.  Command-line arguments beat them: -i, -k, -w and
- * -v, and a UPS list replaces the saved one.
- */
-static GKeyFile *
-load_conf(gboolean iflag, gboolean kflag, gboolean wflag)
-{
-    GKeyFile *kf;
-    char *str;
-    double d;
-    int v;
-
-    conf_path = g_build_filename(g_get_user_config_dir(), "nutgraph",
-                                 "nutgraph.conf", NULL);
-    kf = g_key_file_new();
-    if (!g_key_file_load_from_file(kf, conf_path, G_KEY_FILE_KEEP_COMMENTS,
-        NULL)) {
-        g_key_file_free(kf);
-        return NULL;
-    }
-    conf_mark();
-    if (!iflag && (v = g_key_file_get_integer(kf, "nutgraph", "interval",
-        NULL)) >= 0 && v <= 3600)
-        interval = v;               /* 0 (or none saved): auto */
-    if (!kflag && (v = g_key_file_get_integer(kf, "nutgraph", "keep",
-        NULL)) >= 1 && v <= KEEPMAX)
-        keep = v;
-    if (!wflag && (v = g_key_file_get_integer(kf, "nutgraph", "window",
-        NULL)) >= 1 && v <= 7 * 24 * 60)
-        window = v;
-    if ((str = g_key_file_get_string(kf, "nutgraph", "theme", NULL)) != NULL) {
-        if (strcmp(str, "light") == 0 || strcmp(str, "dark") == 0)
-            theme = str;
-        else
-            g_free(str);
-    }
-    if ((str = g_key_file_get_string(kf, "nutgraph", "arrows", NULL)) != NULL) {
-        theme_arrows = strcmp(str, "theme") == 0;
-        g_free(str);
-    }
-    if ((str = g_key_file_get_string(kf, "nutgraph", "style", NULL)) != NULL) {
-        for (v = 0; v < NSTYLES; v++)
-            if (strcmp(str, styles[v]) == 0)
-                style = v;
-        g_free(str);
-    }
-    if ((v = g_key_file_get_integer(kf, "nutgraph", "bands", NULL)) >= 10 &&
-        v <= 100)
-        bandpct = v;
-    if ((d = g_key_file_get_double(kf, "nutgraph", "cost", NULL)) > 0)
-        cost = d;
-    if ((d = g_key_file_get_double(kf, "nutgraph", "overhead", NULL)) >= 1 &&
-        d <= 2)
-        overhead = d;
-    if ((str = g_key_file_get_string(kf, "nutgraph", "currency", NULL)) != NULL)
-        currency = str;
-    return kf;
-}
-
-static void
-load_ups_conf(GKeyFile *kf, int u)
-{
-    char *group;
-    int v;
-
-    if (kf == NULL)
-        return;
-    group = g_strdup_printf("ups %s", upss[u].spec);
-    upss[u].ticked = g_key_file_get_string_list(kf, group, "ticked", NULL,
-                                                NULL);
-    upss[u].opened = g_key_file_get_string_list(kf, group, "opened", NULL,
-                                                NULL);
-    upss[u].open = g_key_file_get_boolean(kf, group, "open", NULL);
-    upss[u].folded = g_key_file_get_boolean(kf, group, "folded", NULL);
-    upss[u].ident = g_key_file_get_string(kf, group, "device", NULL);
-    v = g_key_file_get_integer(kf, group, "interval", NULL);
-    if (v >= 1 && v <= 3600)
-        upss[u].learned = v;        /* learned in auto */
-    g_free(group);
-    ups_hand_conf(kf, u);
 }
 
 static void
@@ -1340,7 +1504,7 @@ fmt_since(char *buf, size_t len, gint64 since)
 /* The default ticks (ups.realpower, ups.power) find nothing on a UPS that
  * doesn't report power, as many smaller ones don't: tick ups.load instead,
  * which nearly all report.  Once per UPS, as soon as its variables are known,
- * and only with the defaults (no -v, no saved ticks for it).
+ * and only with the defaults (no -o, no saved ticks for it).
  */
 static void
 default_ticks(int ups)
@@ -1352,7 +1516,7 @@ default_ticks(int ups)
     if (u->fallback || u->sections == NULL)
         return;
     u->fallback = TRUE;
-    if (vflag || u->ticked != NULL)
+    if (oflag || u->ticked != NULL)
         return;
 
     for (i = 0; i < series->len; i++) {
@@ -2470,6 +2634,7 @@ pace(int ups, gint64 t, gboolean ok)
         best = u->pollfreq;
     u->learned = CLAMP(best, 1, 3600);
     u->learn_end = 0;
+    vlog(2, "%s: learned: read every %ds", u->label, u->learned);
     set_ival(u, u->learned);
     save_soon();
 }
@@ -2560,6 +2725,12 @@ store(gpointer data)
      * UPS has been down since its last good reading, if there was one (maybe
      * before a restart); its red band starts there, or at the restart.
      */
+    if (r->err != NULL)
+        vlog(2, "%s: not answering (%.0f ms): %s", u->label,
+             r->took / 1000.0, r->err);
+    else
+        vlog(2, "%s: read %u variables in %.0f ms", u->label,
+             r->pairs != NULL ? r->pairs->len : 0, r->took / 1000.0);
     if (r->err != NULL) {
         gap_all(r->ups, r->t);
         if (u->down == 0)
@@ -2713,6 +2884,7 @@ set_ival(struct ups *u, int secs)
     if (g_atomic_int_get(&u->ival) == secs)
         return;
     g_atomic_int_set(&u->ival, secs);
+    vlog(3, "%s: now read every %ds", u->label, secs);
     wake_readers();
 }
 
@@ -2739,7 +2911,11 @@ worker(gpointer data)
 
     next = g_get_monotonic_time();
     for (;;) {
-        g_idle_add(store, nut_read(i));
+        gint64 t0 = g_get_monotonic_time();
+        struct reading *r = nut_read(i);
+
+        r->took = g_get_monotonic_time() - t0;  /* for -vv */
+        g_idle_add(store, r);
         next += period(i);
         /* Sleep until the next reading, or until wake_readers() says an
          * interval changed: a shorter one then counts from now
@@ -2876,7 +3052,7 @@ placeholder(int u)
     if (upss[u].sections != NULL)
         return FALSE;               /* read at least once */
 
-    want = !vflag && upss[u].ticked != NULL ? upss[u].ticked : preset;
+    want = !oflag && upss[u].ticked != NULL ? upss[u].ticked : preset;
 
     return want != NULL && want[0] != NULL;
 }
@@ -4032,7 +4208,7 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
  * unit under it; the time axis at the bottom is shared.
  */
 static gboolean
-draw(GtkWidget *w, cairo_t *cr, gpointer data)
+draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
 {
     struct series *s;
     struct frame f;
@@ -4050,7 +4226,6 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
     (void)data;
     width = gtk_widget_get_allocated_width(w);
     height = gtk_widget_get_allocated_height(w);
-    frame_seen();
     rgb(cr, pal->bg);
     cairo_paint(cr);
     cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
@@ -4395,20 +4570,53 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
         cairo_move_to(cr, hover_x - te.x_advance / 2, bottom + 18);
         cairo_show_text(cr, tbuf);
     }
+    return FALSE;
+}
 
-    /* -F: the frames a second, and the timer for redrawing as time passes */
-    if (fflag) {
-        char fps[64];
+/* -v: in the bottom left corner, how nutgraph is doing: frames a second and
+ * the milliseconds a frame takes, the timer for redrawing as time passes
+ * (and what it waits for), its wake-ups a second and CPU, and the readings
+ * it holds
+ */
+static void
+draw_stats(cairo_t *cr, double height)
+{
+    struct series *s;
+    double fps, ms, wake, cpu;
+    char line[160], w[24], c[24], d[24];
+    guint i, points = 0;
 
-        snprintf(fps, sizeof(fps), "%.1f fps, timer %.2fs", frame_rate(),
-                 tick_ms / 1000.0);
-        cairo_select_font_face(cr, "DejaVu Sans Mono", CAIRO_FONT_SLANT_NORMAL,
-                               CAIRO_FONT_WEIGHT_NORMAL);
-        cairo_set_font_size(cr, 10);
-        rgb(cr, pal->dim);
-        cairo_move_to(cr, 4, height - 4);
-        cairo_show_text(cr, fps);
+    frame_stats(&fps, &ms, &wake, &cpu);
+    for (i = 0; i < series->len; i++) {
+        s = g_ptr_array_index(series, i);
+        points += s->t->len;
     }
+    snprintf(d, sizeof(d), isnan(ms) ? "-" : "%.1fms", ms);
+    snprintf(w, sizeof(w), isnan(wake) ? "-" : "%.1f/s", wake);
+    snprintf(c, sizeof(c), isnan(cpu) ? "-" : "%.2f%%", cpu);
+    snprintf(line, sizeof(line), "%.1f fps \302\267 draw %s \302\267 timer "
+             "%.2fs%s%s \302\267 wake-ups %s \302\267 cpu %s \302\267 "
+             "%u readings", fps, d, tick_ms / 1000.0, *tick_why ? " " : "",
+             tick_why, w, c, points);
+    cairo_select_font_face(cr, "DejaVu Sans Mono", CAIRO_FONT_SLANT_NORMAL,
+                           CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 10);
+    rgb(cr, pal->dim);
+    cairo_move_to(cr, 4, height - 4);
+    cairo_show_text(cr, line);
+}
+
+/* A frame: the graphs, timed for -v, and with -v the statistics over them */
+static gboolean
+draw(GtkWidget *w, cairo_t *cr, gpointer data)
+{
+    struct fstat *f = frame_begin();
+
+    draw_graphs(w, cr, data);
+    f->took = MAX(g_get_monotonic_time() - f->t, 1);
+    if (verbose >= 1)
+        draw_stats(cr, gtk_widget_get_allocated_height(w));
+    vlog(3, "frame drawn in %.1f ms", f->took / 1000.0);
     return FALSE;
 }
 
@@ -4541,16 +4749,21 @@ tick_plan(void)
     if (tick_id != 0)
         g_source_remove(tick_id);
     next = (gint64)((floor(now / col) + 1) * col);
+    tick_why = "(axis)";
     for (u = 0; u < nups; u++)
         blink = blink || (!upss[u].nocrit &&
                            (upss[u].down != 0 || status_crit(&upss[u])));
     if (blink) {
         for (s = now / G_USEC_PER_SEC + 1; s % 5 != 1 && s % 5 != 2; s++)
             ;
-        next = MIN(next, s * G_USEC_PER_SEC);
+        if (s * G_USEC_PER_SEC < next) {
+            next = s * G_USEC_PER_SEC;
+            tick_why = "(blink)";
+        }
     }
     tick_ms = (guint)MAX((next - now) / 1000 + 1, 1);
     tick_id = g_timeout_add(tick_ms, tick, NULL);
+    vlog(3, "next redraw in %u ms %s", tick_ms, tick_why);
 }
 
 static gboolean
@@ -4864,7 +5077,7 @@ main(int argc, char *argv[])
     GtkWidget *win, *paned, *side, *scroll, *list, *grid, *spin, *combo;
     GApplication *app;
     GError *error = NULL;
-    GKeyFile *kf;
+    GKeyFile *kf, *st;
     gboolean iflag = FALSE, kflag = FALSE, wflag = FALSE;
     char buf[32], **specs;
     const char *self = argv[0];     /* before argv moves past the options */
@@ -4877,18 +5090,10 @@ main(int argc, char *argv[])
 
     preset = g_strsplit("ups.realpower,ups.power", ",", -1);
 
-    while ((ch = getopt(argc, argv, ":Fhi:k:Vv:w:")) != -1) {
+    while ((ch = getopt(argc, argv, ":hi:k:o:Vvw:")) != -1) {
         switch (ch) {
-        case 'F':
-            fflag = TRUE;
-            break;
-
         case 'h':
             usage();
-            exit(0);
-
-        case 'V':
-            printf("%s\n", PROG_VERSION);
             exit(0);
 
         case 'i':
@@ -4908,10 +5113,18 @@ main(int argc, char *argv[])
             kflag = TRUE;
             break;
 
-        case 'v':
+        case 'o':
             g_strfreev(preset);
             preset = g_strsplit(optarg, ",", -1);
-            vflag = TRUE;
+            oflag = TRUE;
+            break;
+
+        case 'V':
+            printf("%s\n", PROG_VERSION);
+            exit(0);
+
+        case 'v':
+            verbose++;
             break;
 
         case 'w':
@@ -4944,7 +5157,7 @@ main(int argc, char *argv[])
         g_application_activate(app);
         g_dbus_connection_flush_sync(g_application_get_dbus_connection(app),
                                      NULL, NULL);
-        if (argc > 0 || iflag || kflag || wflag || vflag)
+        if (argc > 0 || iflag || kflag || wflag || oflag)
             warnx("already running: its window comes to the front, and the "
                   "arguments are ignored");
         return 0;
@@ -4954,7 +5167,8 @@ main(int argc, char *argv[])
     gtk_init(&argc, &argv);
     icon_dirs();
     series = g_ptr_array_new();
-    kf = load_conf(iflag, kflag, wflag);
+    kf = conf_load(kflag);
+    st = state_load(kf, iflag, wflag);
     arrows_setup();
 
     /* A theme set in the config: GTK's dark variant for the sidebar too, if
@@ -4971,8 +5185,17 @@ main(int argc, char *argv[])
     history = (gint64)keep * 24 * 60 * 60;
     if (window > keep * 24 * 60)
         window = keep * 24 * 60;
-    specs = argc == 0 && kf != NULL ?
-        g_key_file_get_string_list(kf, "nutgraph", "ups", NULL, NULL) : NULL;
+    /* The UPSes: the command line's, else the settings' list, else those from
+     * the last run, else all on localhost
+     */
+    specs = NULL;
+    if (argc == 0 && kf != NULL)
+        specs = g_key_file_get_string_list(kf, "nutgraph", "ups", NULL, NULL);
+    if (argc == 0 && (specs == NULL || specs[0] == NULL) && st != NULL) {
+        g_strfreev(specs);
+        specs = g_key_file_get_string_list(st, "nutgraph", "ups", NULL, NULL);
+    }
+    ups_args = argc > 0;
     if (argc > 0)
         for (i = 0; i < argc; i++)
             add_ups(argv[i]);
@@ -4982,25 +5205,29 @@ main(int argc, char *argv[])
     else
         local_upses();
     g_strfreev(specs);
-    for (i = 0; i < nups; i++)
-        load_ups_conf(kf, i);
+    for (i = 0; i < nups; i++) {
+        ups_hand_conf(kf, i);
+        ups_state(st, i);
+    }
     width = 1100;
     height = 650;
-    if (kf != NULL) {
-        if ((ch = g_key_file_get_integer(kf, "nutgraph", "width",
+    if (st != NULL) {
+        if ((ch = g_key_file_get_integer(st, "nutgraph", "width",
             NULL)) >= 300)
             width = ch;
-        if ((ch = g_key_file_get_integer(kf, "nutgraph", "height",
+        if ((ch = g_key_file_get_integer(st, "nutgraph", "height",
             NULL)) >= 200)
             height = ch;
-        if (g_key_file_has_key(kf, "nutgraph", "x", NULL) &&
-            g_key_file_has_key(kf, "nutgraph", "y", NULL)) {
-            x = g_key_file_get_integer(kf, "nutgraph", "x", NULL);
-            y = g_key_file_get_integer(kf, "nutgraph", "y", NULL);
+        if (g_key_file_has_key(st, "nutgraph", "x", NULL) &&
+            g_key_file_has_key(st, "nutgraph", "y", NULL)) {
+            x = g_key_file_get_integer(st, "nutgraph", "x", NULL);
+            y = g_key_file_get_integer(st, "nutgraph", "y", NULL);
             placed = on_screen(x, y);
         }
-        conf_base = kf;             /* what saving starts from */
+        g_key_file_free(st);
     }
+    if (kf != NULL)
+        g_key_file_free(kf);
 
     mainwin = win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(win), "nutgraph");
@@ -5008,6 +5235,7 @@ main(int argc, char *argv[])
     if (placed)
         gtk_window_move(GTK_WINDOW(win), x, y);
     g_signal_connect(win, "delete-event", G_CALLBACK(closing), NULL);
+    conf_watch();                   /* a change to the settings, at once */
     g_signal_connect(win, "destroy", G_CALLBACK(gtk_main_quit), NULL);
     g_unix_signal_add(SIGHUP, killed, NULL);
     g_unix_signal_add(SIGINT, killed, NULL);
