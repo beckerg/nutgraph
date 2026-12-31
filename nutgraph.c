@@ -255,6 +255,34 @@ static gboolean     hover_on;           /* the pointer is over a graph */
 static double       panel_y[MAXPANELS][2];
 static int          npanel_y;
 static GdkRectangle tip_area[2];        /* 0 the 30 days, 1 the window */
+
+/* For -F: when the last frames were drawn (microseconds, a ring), and the
+ * timer last set for redrawing as time passes
+ */
+#define NFRAMES         256
+static gint64       frame_t[NFRAMES];
+static int          frame_next;
+static guint        tick_ms;
+
+static void
+frame_seen(void)
+{
+    frame_t[frame_next] = g_get_monotonic_time();
+    frame_next = (frame_next + 1) % NFRAMES;
+}
+
+/* The frames a second over the last five seconds */
+static double
+frame_rate(void)
+{
+    gint64 since = g_get_monotonic_time() - 5 * G_USEC_PER_SEC;
+    int i, n = 0;
+
+    for (i = 0; i < NFRAMES; i++)
+        if (frame_t[i] != 0 && frame_t[i] >= since)
+            n++;
+    return n / 5.0;
+}
 static char        *tip_text[2];        /* their tables, as markup */
 
 /* A tooltip's table: a title, rows of cells (the first left-aligned, the
@@ -276,6 +304,7 @@ static char        *currency;          /* shown before a cost ("$") */
 static GtkWidget   *area;
 static GtkWidget   *mainwin, *mainpaned, *rangebox, *sidebox;
 static gboolean     vflag;                  /* -v given: it beats saved ticks */
+static gboolean     fflag;                  /* -F: show the frames per second */
 static char        *conf_path;
 static GKeyFile    *conf_base;         /* the config as last read or written */
 static struct stat  conf_st;           /* and its file then */
@@ -353,6 +382,9 @@ static const int    windows[] = { 5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480
 
 static void log_mark(struct ups *u, gint64 t, const char *what, const char *err);
 static void span_words(char *buf, size_t len, int mins);
+static void wake_readers(void);
+static void set_ival(struct ups *u, int secs);
+static void tick_plan(void);
 static gboolean energy_save_all(gpointer data);
 static gboolean fit_sidebar(gpointer data);
 static struct series *series_of(int ups, const char *var);
@@ -364,6 +396,7 @@ usage(void)
     printf("usage: %s [options] [ups[@host[:port]] ...]\n", progname);
     printf("usage: %s -h\n", progname);
     printf("usage: %s -V\n", progname);
+    printf("-F       show the frames per second and the redraw timer\n");
     printf("-h       print this help list\n");
     printf("-i secs  seconds between readings, or auto (default: auto)\n");
     printf("-k days  days of history kept, 1 to %d (default: %d)\n", KEEPMAX, keep);
@@ -2371,11 +2404,11 @@ pace(int ups, gint64 t, gboolean ok)
                 s->lastchange = 0;  /* no gap across an outage */
         }
         if (u->learned == 0)
-            g_atomic_int_set(&u->ival, AUTO_DOWN);
+            set_ival(u, AUTO_DOWN);
         return;
     }
     if (u->learned > 0 && u->learn_end == 0) {
-        g_atomic_int_set(&u->ival, u->learned);
+        set_ival(u, u->learned);
         return;
     }
 
@@ -2390,7 +2423,7 @@ pace(int ups, gint64 t, gboolean ok)
                 g_array_set_size(s->gaps, 0);
         }
     }
-    g_atomic_int_set(&u->ival, u->pollint > 0 ? u->pollint : AUTO_FAST);
+    set_ival(u, u->pollint > 0 ? u->pollint : AUTO_FAST);
     if (t < u->learn_end)
         return;
 
@@ -2412,7 +2445,7 @@ pace(int ups, gint64 t, gboolean ok)
         best = u->pollfreq;
     u->learned = CLAMP(best, 1, 3600);
     u->learn_end = 0;
-    g_atomic_int_set(&u->ival, u->learned);
+    set_ival(u, u->learned);
     save_soon();
 }
 
@@ -2619,7 +2652,33 @@ store(gpointer data)
     g_free(r->status);
     g_free(r);
     gtk_widget_queue_draw(area);
+    tick_plan();                    /* it may blink now, or no longer */
     return G_SOURCE_REMOVE;
+}
+
+/* The readers sleep on wake_cond until their next reading; whatever changes
+ * an interval wakes them, so a shorter one takes effect at once.
+ */
+static GMutex       wake_lock;
+static GCond        wake_cond;
+
+static void
+wake_readers(void)
+{
+    g_mutex_lock(&wake_lock);
+    g_cond_broadcast(&wake_cond);
+    g_mutex_unlock(&wake_lock);
+}
+
+/* A UPS's own interval in auto, waking the readers when it changes.
+ */
+static void
+set_ival(struct ups *u, int secs)
+{
+    if (g_atomic_int_get(&u->ival) == secs)
+        return;
+    g_atomic_int_set(&u->ival, secs);
+    wake_readers();
 }
 
 /* The microseconds between readings of a UPS: the interval, or in auto its
@@ -2647,15 +2706,17 @@ worker(gpointer data)
     for (;;) {
         g_idle_add(store, nut_read(i));
         next += period(i);
-        /* Sleep in steps, so a shorter interval takes effect soon
+        /* Sleep until the next reading, or until wake_readers() says an
+         * interval changed: a shorter one then counts from now
          */
+        g_mutex_lock(&wake_lock);
         while (g_get_monotonic_time() < next) {
-            gint64 left = next - g_get_monotonic_time();
-
-            g_usleep(MIN(left, 200000));
+            if (!g_cond_wait_until(&wake_cond, &wake_lock, next))
+                break;              /* time for the next reading */
             if (next - g_get_monotonic_time() > period(i))
                 next = g_get_monotonic_time() + period(i);
         }
+        g_mutex_unlock(&wake_lock);
         if (next < g_get_monotonic_time())
             next = g_get_monotonic_time();
     }
@@ -2789,7 +2850,8 @@ placeholder(int u)
  */
 struct frame {
     double  left, right;
-    gint64  t0, now, hover_t;
+    double  t0, now;        /* seconds, with the fraction: smooth scrolling */
+    gint64  hover_t;
 };
 
 /* A series of a UPS by its variable's name, or NULL if it has none.
@@ -2855,7 +2917,7 @@ power(int ups, const struct frame *f, double *avg, double *err, gboolean *est)
         *est = TRUE;
     }
 
-    for (j = first_at(s, f->t0); j < s->t->len; j++) {
+    for (j = first_at(s, (gint64)floor(f->t0)); j < s->t->len; j++) {
         t = g_array_index(s->t, gint64, j);
         v = g_array_index(s->v, double, j);
         if (isnan(v)) {
@@ -3524,7 +3586,7 @@ draw_span_info(cairo_t *cr, const struct frame *f, int ups, double top,
         return;
     for (i = 0; i < upss[ups].spans->len; i++) {
         sp = &g_array_index(upss[ups].spans, struct span, i);
-        end = sp->to != 0 ? sp->to : f->now;
+        end = sp->to != 0 ? sp->to : (gint64)f->now;
         if (f->hover_t >= sp->from && f->hover_t <= end)
             break;
         sp = NULL;
@@ -3659,7 +3721,7 @@ plot(cairo_t *cr, const struct frame *f, struct series *s, double py,
      * the left edge), by pixel column
      */
     cols = g_array_new(FALSE, FALSE, sizeof(struct column));
-    j = first_at(s, f->t0);
+    j = first_at(s, (gint64)floor(f->t0));
     for (j = j > 0 ? j - 1 : 0; j < s->t->len; j++) {
         t = g_array_index(s->t, gint64, j);
         c = cols->len > 0 ?
@@ -3779,7 +3841,7 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
         s = g_ptr_array_index(series, i);
         if (s->ups != ups || s->group != g || !shown(s))
             continue;
-        for (j = first_at(s, f->t0); j < s->t->len; j++) {
+        for (j = first_at(s, (gint64)floor(f->t0)); j < s->t->len; j++) {
             if (isnan(g_array_index(s->v, double, j)))
                 continue;
             v = convert(s, g_array_index(s->v, double, j));
@@ -3952,6 +4014,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
     (void)data;
     width = gtk_widget_get_allocated_width(w);
     height = gtk_widget_get_allocated_height(w);
+    frame_seen();
     rgb(cr, pal->bg);
     cairo_paint(cr);
     cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
@@ -3994,8 +4057,8 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
 
     f.left = 64;
     f.right = width - 16;
-    f.now = g_get_real_time() / G_USEC_PER_SEC;
-    f.t0 = f.now - (gint64)window * 60;
+    f.now = g_get_real_time() / (double)G_USEC_PER_SEC;
+    f.t0 = f.now - (double)window * 60;
     top = 4;
 
     /* All the UPSes' power together, in a line of its own above the graphs,
@@ -4084,8 +4147,8 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             hovering = hover_y >= panel_y[i][0] && hover_y < panel_y[i][1];
     hover_on = hovering;
     npanel_y = 0;
-    f.hover_t = hovering ? f.t0 + (gint64)((hover_x - f.left) /
-                                           (f.right - f.left) * (f.now - f.t0)) : f.now;
+    f.hover_t = (gint64)(hovering ? f.t0 + (hover_x - f.left) /
+                         (f.right - f.left) * (f.now - f.t0) : f.now);
 
     py = top;
     for (u = 0; u < nups; u++) {
@@ -4151,7 +4214,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             mx = (f.left + f.right - te.x_advance) / 2;
             if (mx < endx + 24)
                 mx = endx + 24;
-            alpha = f.now % 5 == 1 ? 0.35 : 1.0;
+            alpha = (gint64)f.now % 5 == 1 ? 0.35 : 1.0;
             cairo_set_source_rgba(cr, pal->alert[0], pal->alert[1], pal->alert[2],
                                   alpha);
             cairo_move_to(cr, mx, py + 16);
@@ -4184,7 +4247,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
                                            CAIRO_FONT_WEIGHT_BOLD);
                     cairo_set_source_rgba(cr, pal->alert[0], pal->alert[1],
                                           pal->alert[2],
-                                          f.now % 5 == 1 ? 0.35 : 1.0);
+                                          (gint64)f.now % 5 == 1 ? 0.35 : 1.0);
                 } else {
                     rgb(cr, note ? pal->text : pal->dim);
                 }
@@ -4287,6 +4350,20 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
         rgb(cr, pal->text);
         cairo_move_to(cr, hover_x - te.x_advance / 2, bottom + 18);
         cairo_show_text(cr, tbuf);
+    }
+
+    /* -F: the frames a second, and the timer for redrawing as time passes */
+    if (fflag) {
+        char fps[64];
+
+        snprintf(fps, sizeof(fps), "%.1f fps, timer %.2fs", frame_rate(),
+                 tick_ms / 1000.0);
+        cairo_select_font_face(cr, "DejaVu Sans Mono", CAIRO_FONT_SLANT_NORMAL,
+                               CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, 10);
+        rgb(cr, pal->dim);
+        cairo_move_to(cr, 4, height - 4);
+        cairo_show_text(cr, fps);
     }
     return FALSE;
 }
@@ -4395,30 +4472,59 @@ graph_tip(GtkWidget *w, gint x, gint y, gboolean kb, GtkTooltip *tip,
     return FALSE;
 }
 
-/* Every second: redraw once the time axis has moved by a whole pixel column
- * (at 3 hours over 750 pixels, every 15 s), or, while a UPS isn't answering,
- * as its "not answering since" turns light and back (seconds 1 and 2 of every
- * five).  A new reading, the pointer, the controls and a resize ask for a
+/* Redrawing as time passes, with one timer set for the next moment the
+ * graphs change by themselves: when the time axis has moved by another pixel
+ * column (at 1 hour over 1100 pixels, every 3.3 s; at 5 minutes, every
+ * 0.27 s, so it scrolls smoothly), or, while a UPS isn't answering or its
+ * status is critical, when that turns light or back (seconds 1 and 2 of
+ * every five).  Planned again after each firing, a new reading, a new Range
+ * and a resize; a new reading, the pointer and the controls ask for a
  * redraw themselves.
  */
-static gboolean
-tick(gpointer data)
+static guint        tick_id;
+
+static gboolean tick(gpointer data);
+
+static void
+tick_plan(void)
 {
-    static gint64 last = -1;
-    gint64 now = g_get_real_time() / G_USEC_PER_SEC, col;
+    gint64 now = g_get_real_time(), next, s;
     double width = gtk_widget_get_allocated_width(area) - 64 - 16;
+    double col = (double)window * 60 * G_USEC_PER_SEC / MAX(width, 1);
     gboolean blink = FALSE;
     int u;
 
-    (void)data;
+    if (tick_id != 0)
+        g_source_remove(tick_id);
+    next = (gint64)((floor(now / col) + 1) * col);
     for (u = 0; u < nups; u++)
         blink = blink || upss[u].down != 0 || status_crit(&upss[u]);
-    col = (gint64)floor(now / ((double)window * 60 / MAX(width, 1)));
-    if (col != last || (blink && (now % 5 == 1 || now % 5 == 2))) {
-        last = col;
-        gtk_widget_queue_draw(area);
+    if (blink) {
+        for (s = now / G_USEC_PER_SEC + 1; s % 5 != 1 && s % 5 != 2; s++)
+            ;
+        next = MIN(next, s * G_USEC_PER_SEC);
     }
-    return G_SOURCE_CONTINUE;
+    tick_ms = (guint)MAX((next - now) / 1000 + 1, 1);
+    tick_id = g_timeout_add(tick_ms, tick, NULL);
+}
+
+static gboolean
+tick(gpointer data)
+{
+    (void)data;
+    tick_id = 0;
+    gtk_widget_queue_draw(area);
+    tick_plan();
+    return G_SOURCE_REMOVE;
+}
+
+static void
+area_resized(GtkWidget *w, GdkRectangle *a, gpointer data)
+{
+    (void)w;
+    (void)a;
+    (void)data;
+    tick_plan();
 }
 
 /* The interval as text in its box: the seconds and their unit, "2s", or
@@ -4517,6 +4623,7 @@ interval_changed(GtkSpinButton *b, gpointer data)
             upss[u].learn_end = 0;
         }
     g_atomic_int_set(&interval, v);
+    wake_readers();
     save_soon();
 }
 
@@ -4526,6 +4633,7 @@ window_changed(GtkComboBox *c, gpointer data)
     (void)data;
     window = windows[gtk_combo_box_get_active(c)];
     gtk_widget_queue_draw(area);
+    tick_plan();
     save_soon();
 }
 
@@ -4609,6 +4717,31 @@ raise_window(GApplication *app, gpointer data)
         gtk_window_present(GTK_WINDOW(mainwin));
 }
 
+/* GTK looks at its icon directories at most every 5 seconds when it looks
+ * up an icon, to see whether they changed: each theme in the chain (yours,
+ * hicolor, Adwaita, ...) in each directory of its search path, most of which
+ * don't exist (36 stats here).  Keep only the directories that do; one made
+ * later counts from the next start.
+ */
+static void
+icon_dirs(void)
+{
+    GtkIconTheme *it = gtk_icon_theme_get_default();
+    gchar **path;
+    const gchar **keep;
+    gint n, i, k = 0;
+
+    gtk_icon_theme_get_search_path(it, &path, &n);
+    keep = g_new0(const gchar *, n + 1);
+    for (i = 0; i < n; i++)
+        if (g_file_test(path[i], G_FILE_TEST_IS_DIR))
+            keep[k++] = path[i];
+    if (k > 0 && k < n)
+        gtk_icon_theme_set_search_path(it, keep, k);
+    g_free(keep);
+    g_strfreev(path);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -4628,8 +4761,12 @@ main(int argc, char *argv[])
 
     preset = g_strsplit("ups.realpower,ups.power", ",", -1);
 
-    while ((ch = getopt(argc, argv, ":hi:k:Vv:w:")) != -1) {
+    while ((ch = getopt(argc, argv, ":Fhi:k:Vv:w:")) != -1) {
         switch (ch) {
+        case 'F':
+            fflag = TRUE;
+            break;
+
         case 'h':
             usage();
             exit(0);
@@ -4699,6 +4836,7 @@ main(int argc, char *argv[])
     g_signal_connect(app, "activate", G_CALLBACK(raise_window), NULL);
 
     gtk_init(&argc, &argv);
+    icon_dirs();
     series = g_ptr_array_new();
     kf = load_conf(iflag, kflag, wflag);
 
@@ -4863,6 +5001,7 @@ main(int argc, char *argv[])
                           GDK_LEAVE_NOTIFY_MASK | GDK_SCROLL_MASK |
                           GDK_SMOOTH_SCROLL_MASK | GDK_BUTTON_PRESS_MASK);
     g_signal_connect(area, "draw", G_CALLBACK(draw), NULL);
+    g_signal_connect(area, "size-allocate", G_CALLBACK(area_resized), NULL);
     g_signal_connect(area, "motion-notify-event", G_CALLBACK(motion), NULL);
     g_signal_connect(area, "leave-notify-event", G_CALLBACK(leave), NULL);
     gtk_widget_set_has_tooltip(area, TRUE);
@@ -4882,7 +5021,7 @@ main(int argc, char *argv[])
      */
     pal = colorset();
     g_signal_connect(mainwin, "style-updated", G_CALLBACK(theme_changed), NULL);
-    g_timeout_add_seconds(1, tick, NULL);
+    tick_plan();
     g_timeout_add_seconds(600, energy_save_all, NULL);
 
     /* The history of last time, from the files, before the first reading
