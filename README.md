@@ -1,56 +1,108 @@
 # nutgraph
 
-nutgraph graphs the readings of one or more UPSes live, in a window: watts, volt-amperes, load, voltages, battery charge, runtime, temperatures, anything numeric the UPS reports. It reads them from [Network UPS Tools](https://networkupstools.org/) (NUT), so it works with every UPS that NUT supports, from any vendor, on the local machine or on other hosts, side by side.
+nutgraph graphs the readings of one or more UPSes live, in a window. It shows anything numeric a UPS reports: watts, volt-amperes, load, voltages, battery charge, runtime and temperatures.
 
-![nutgraph with four UPSes over six hours: each title line gives the status, voltage, load and runtime, and the power and its cost; one UPS is on battery in red, another is charging, and the bold line on top adds them all up](screenshot.png)
+It reads the UPSes through [Network UPS Tools](https://networkupstools.org/) (NUT). So it works with every UPS that NUT supports, from any vendor, and it can show UPSes on the local machine and on other hosts side by side.
 
-## Features
+![nutgraph with four UPSes over six hours: each title line gives the status, voltage, load and runtime, and the power and its cost. One UPS is on battery, in red, and another is charging. The bold line on top shows their sum](screenshot.png)
 
-- Several UPSes at once, each with a graph of its own, and one panel per unit inside it (W and VA together, then %, V, A, Hz, temperature in °F, times in minutes).
-- The same color for the same variable in every UPS's graph.
-- Each UPS read as often as its driver refreshes its values, learned in its first ten minutes (12 or 30 seconds for most USB drivers), or every 1 to 3600 seconds for all; shown over 5 minutes up to the history kept (a day, or up to a week with `-k`); both can be changed in the window, the range also with the mouse wheel over the graphs.
-- A history file per UPS and day (CSV, in `~/.local/share/nutgraph/`), read back in at start: the graphs go on across restarts, and an outage keeps the time it began. The files also open in a spreadsheet or gnuplot.
-- A sidebar with each UPS and its variables in sections by category (battery, input, output, ups...), each opened with a click; tick a variable to graph it. Every reading fetches all of a UPS's numeric variables, so a variable ticked later shows its history from the start.
-- The legend shows the latest values, or the values under the pointer.
-- One nutgraph per desktop session: starting it again, from the menu say, brings the running window to the front.
-- Where each UPS is, after its name in the sidebar: `location=` in its `[ups ...]` section, or else `device.location` from its NUT host (`override.device.location` in `ups.conf`).
-- `total=false` in a UPS's `[ups ...]` section leaves it out of the totals in the bold line above the graphs (its window and its 30 days), for a load already counted in another: a machine whose BMC reports its power, plugged into a metered PDU that is in the list too.  Its own graph and figures stay, and the sidebar says "not in total" after its name.
-- `critical=false` in a UPS's section makes it no alarm: when it stops answering (a lab machine whose outlets are off at night), its name stays as it is and "not answering since" shows in dim red, without blinking.
-- Each graph's title shows the UPS's average power over the Range and, with `cost=` (per kWh) in the config, what it costs per day and month; `overhead=` adds the UPS's own losses (a power meter at its plug against `ups.realpower` gives the factor), globally or per UPS in its `[ups ...]` section.  `idle=` (per UPS, in W) adds what the UPS itself draws regardless of the load, measured at its plug with nothing plugged into it.  nutgraph also graphs that power at the wall as its own variable, `wall.realpower` (section "wall").  A UPS that says 0 W but some VA (a load too small for its watt meter) counts its VA times `pf=` (per UPS, default 0.5), marked as an estimate.  Without it, nutgraph takes the model's value from `ups-idle.csv`, a small table of verified values (ENERGY STAR listings checked against the model NUT reports, and measurements); additions welcome. A `ups-idle.csv` next to the program comes first, so `./nutgraph` in the build directory uses the repo's copy without installing.
-- A running total of the last 30 days under each UPS in the sidebar (kWh, and the cost with `cost=` set, plus how much of the 30 days was measured), from a small per-day energy log kept for good.  With two or more UPSes, a bold line above the graphs adds them all up: "avg 1h = ..." for the time window shown, and on its left "total 30d = ..." for the 30 days, room permitting.
-- A click on the triangle before a UPS's name in the graphs (or on the name) folds its graph away and keeps its title line with power and cost; with all folded, the window is a compact cost list.
-- Each title line shows the UPS's status, battery charge while on battery or charging, voltage, load and runtime between its name and its power: dim while online, red and blinking while on battery, low, shutting down or overloaded.
-- The config can be edited by hand while nutgraph runs: it takes over the hand-set values before saving and keeps comments.
-- Dark graphs with a dark GTK theme, or set with `theme=dark` (or `light`) in the config.
-- Styles: lines from reading to reading (with a dot on each reading once they are far enough apart), steps that hold each reading until the next, or dots alone, nothing claimed between readings; Auto, the default, shows dots while the readings are a pixel or more apart and steps once they crowd closer.
-- The settings are in `~/.config/nutgraph/nutgraph.conf`, which only you write; nutgraph takes a change to it over while it runs. What nutgraph remembers itself (the UPSes from the last run, the variables ticked, the open sections, the interval, the time window, the style, and the window's size and position) is in `~/.local/state/nutgraph/state`, written a second after each change and at the end, and comes back at the next start. An older nutgraph kept all of it in `nutgraph.conf`; the first start moves its own state out, keeping the old file as `nutgraph.conf.pre-state`.
-- It talks NUT's network protocol to `upsd` directly, with a reader thread per UPS: no `upsc` processes.
-- A UPS that stops answering turns red, "not answering since" its last good reading (not "down": the UPS itself may be fine), its lines break at the gap and its legend shows "-"; it is asked again every interval and picks up by itself when it's back.
-- Outages show as bands behind the lines: light red where a UPS didn't answer, hatched grey where nutgraph wasn't running. Hovering over one tells which it was, from when to when and how long.
-- The graph's title shows each UPS's maker and model. If another device starts answering under a UPS's name (cables switched, a UPS replaced), the lines break and a dashed line marks the change.
+## The graphs
+
+- Each UPS gets a graph of its own, with one panel per unit: W and VA together, then %, V, A, Hz, temperatures in °F, and times in minutes.
+- A variable has the same color in every UPS's graph.
+- The legend shows the latest values. With the pointer over a graph, it shows the values at that time instead, and a line marks the time.
+- The time axis shows the start of the time window at its left end and now at its right, with round times in between. It sits right under the last graph shown.
+- Each graph's title line shows the UPS's status, voltage, load and runtime, then its average power and what it costs. The status is dim while the UPS is online. It turns red and blinks while the UPS is on battery, low, shutting down or overloaded.
+- A click on the triangle before a UPS's name folds its graph away. The title line stays, with its power and cost. With every graph folded, the window becomes a compact cost list.
+- A UPS that stops answering shows "not answering since" the time of its last good reading. Its lines break at the gap. nutgraph keeps asking, and the UPS comes back by itself.
+- Outages show as bands behind the lines: light red where a UPS didn't answer, and hatched grey where nutgraph wasn't running. With the pointer over a band, a box tells which it was, from when to when, and for how long.
+- If another device starts answering under a UPS's name (cables switched, or a UPS replaced), the lines break and a dashed line marks the change.
+- Four styles: lines from reading to reading, steps that hold each reading until the next, dots alone, or Auto (the default). Auto shows dots while the readings are at least a pixel apart, and steps once they crowd closer.
+- The graphs follow the GTK theme: dark with a dark theme, and light with a light one. `theme=dark` or `theme=light` in the settings overrides that.
+
+## Power and cost
+
+- The average power of each UPS is at the wall. nutgraph uses `input.realpower` where the UPS reports it. Otherwise it takes `ups.realpower` (the UPS's output), times `overhead=` for the UPS's own losses, plus `idle=` for what the UPS draws with no load.
+- Without `idle=`, nutgraph looks the UPS's model up in `ups-idle.csv`. That's a small table of verified values: ENERGY STAR listings checked against the model NUT reports, and measurements. Additions are welcome. A copy next to the program comes first, so a `./nutgraph` in the build directory uses the repo's copy without installing.
+- A UPS whose watt meter reads 0 W on a small load counts its VA times `pf=` (default 0.5) instead. Such figures are marked as estimates, with ≈ in place of =.
+- The power at the wall is also a variable of its own, `wall.realpower`, in the section "wall".
+- With `cost=` (the price of a kWh), each title line also shows the cost per day and per month.
+- Under each UPS, the sidebar shows its last 30 days: energy, cost, and how much of the 30 days was measured. They come from a small per-day energy log that nutgraph keeps for good. The tooltip says the same in words.
+- With two or more UPSes, a bold line above the graphs shows their sum. On its left is the total of the last 30 days, and on its right the average over the time window shown. Each half has a tooltip with a table by UPS.
+- `total=false` leaves a UPS out of the totals. That's for a load counted already in another, such as a machine whose BMC reports its power while it hangs on a metered PDU that is in the list too. Its own graph and figures stay, and the sidebar says "not in total" after its name.
+
+## The sidebar
+
+- At the top are the Interval, the Range and the Style.
+- The Interval is how often each UPS is read. In auto, the default, nutgraph learns each UPS's pace in its first ten minutes: as often as its driver refreshes its values, which is every 12 or 30 seconds for most USB drivers. A fixed interval of 1 to 3600 seconds applies to all UPSes.
+- The Range is the time window shown, from 5 minutes up to the history kept: a day, or up to a week with `keep=` or `-k`. The mouse wheel over the graphs changes it too.
+- Below them comes each UPS, with its location after its name and its variables in sections by category, such as battery, input, output and ups. A click opens a section, and a tick graphs a variable. Every reading fetches all of a UPS's numeric variables, so a variable ticked later shows its history from the start.
+
+## Settings
+
+The settings are in `~/.config/nutgraph/nutgraph.conf`. Only you write this file. nutgraph reads it at the start, and it notices a change while it runs. Most changes take effect at once. A new UPS list, theme, arrows or keep takes effect at the next start.
+
+In the `[nutgraph]` section:
+
+| key | meaning | default |
+|---|---|---|
+| `ups` | the UPSes, separated by semicolons | those from the last run |
+| `keep` | days of history kept, 1 to 7 | 1 |
+| `cost` | the price of a kWh | none |
+| `currency` | shown before a cost | `$` |
+| `overhead` | the wall's power over the UPS's output, 1 to 2 | 1 |
+| `bands` | how much of a graph's height the outage bands fill, in percent | 85 |
+| `theme` | `auto`, `light` or `dark` | `auto` |
+| `axis` | `graphs` (under the last graph shown) or `bottom` (at the bottom of the window) | `graphs` |
+| `arrows` | `cached` (the sidebar's arrows from the icon theme, looked up once) or `theme` (as GTK draws them) | `cached` |
+
+In a UPS's own section, such as `[ups eaton5s]`:
+
+| key | meaning |
+|---|---|
+| `location` | where it is, shown after its name (otherwise its NUT host's `device.location`) |
+| `overhead` | its own overhead, in place of the global one |
+| `idle` | what it draws with no load, in W |
+| `pf` | the power factor for its VA when its watt meter reads 0 (default 0.5) |
+| `total=false` | leaves it out of the totals |
+| `critical=false` | no alarm when it stops answering (for a lab machine whose outlets are off at night): "not answering since" shows in dim red, without blinking |
+
+## What nutgraph keeps
+
+- `~/.local/state/nutgraph/state` holds what nutgraph remembers itself. That's the UPSes from the last run, the variables ticked, the sections open, the interval, the time window, the style, and the window's size and position. nutgraph writes it a second after each change and when it ends, so a crash loses at most the last second.
+- `~/.local/share/nutgraph/UPS/` holds a history file for each day (CSV) and the energy log (`energy.csv`). nutgraph reads the history back in at the start, so the graphs continue across restarts, and an outage keeps the time it began. The files also open in a spreadsheet or gnuplot.
+- An older nutgraph kept its state in `nutgraph.conf`. The first start of a newer one moves the state out, and keeps the old file as `nutgraph.conf.pre-state`.
+
+## How it runs
+
+- It talks NUT's network protocol to `upsd` directly, with one reader thread per UPS, and starts no `upsc` processes.
+- It wakes up only when there is something to do: for a reading, when the time axis has moved by a pixel, or for a blink. With six UPSes that comes to about five wake-ups a second.
+- There is one nutgraph per desktop session. Starting it again, from the menu for example, brings the running window to the front.
 
 ## Requirements
 
-- GTK 3 and `pkg-config`: `pkg install gtk3 pkgconf` on FreeBSD, `dnf install gtk3-devel` on Fedora
-- A NUT `upsd` to read from; reading needs no login. For a UPS on another host, its `upsd` has to listen on an address you can reach (`LISTEN` in `upsd.conf`).
+- GTK 3 and `pkg-config`: `pkg install gtk3 pkgconf` on FreeBSD, or `dnf install gtk3-devel` on Fedora.
+- A NUT `upsd` that nutgraph can reach. Reading needs no login. For a UPS on another host, its `upsd` has to listen on an address you can reach (`LISTEN` in `upsd.conf`).
 
 ## Building
 
     make
     make install
 
-`make install` puts the program in `/usr/local/bin`, the man page in `/usr/local/share/man/man1` and a desktop entry in `/usr/local/share/applications`; set `PREFIX` (and `DESTDIR` for staging) to change that. The Makefile works with BSD make and GNU make 4.0 or later. Written on FreeBSD (clang) and tested on Fedora 44 (gcc); it should build anywhere GTK 3 does.
+`make install` puts the program in `/usr/local/bin`, the man page in `/usr/local/share/man/man1`, `ups-idle.csv` in `/usr/local/share/nutgraph` and a desktop entry in `/usr/local/share/applications`. Set `PREFIX` to install elsewhere, and `DESTDIR` for staging. The Makefile works with BSD make and with GNU make 4.0 or later. nutgraph is written on FreeBSD (clang) and tested on Fedora 44 (gcc). It should build anywhere GTK 3 does.
 
 ## Usage
 
-    nutgraph [-i secs] [-k days] [-v var[,var...]] [-w mins] [ups[@host[:port]] ...]
+    nutgraph [-i secs] [-k days] [-o var[,var...]] [-v] [-w mins] [ups[@host[:port]] ...]
 
-For example, the local UPS `eaton5s` and the UPS `cp1500` on host `gw`, every 5 seconds:
+For example, the local UPS `eaton5s` and the UPS `cp1500` on the host `gw`, every 5 seconds:
 
     nutgraph -i 5 eaton5s cp1500@gw
 
-After that, plain `nutgraph` brings the same view back. With no UPS given the first time, it graphs every UPS that `upsd` on localhost knows. See `nutgraph(1)` for the details.
+After that, a plain `nutgraph` brings back the same view. Started the first time without a UPS, it graphs every UPS that `upsd` on localhost knows.
+
+`-o` sets the variables ticked at the start. `-v` shows how nutgraph is doing at the bottom of the window, and `-vv` and `-vvv` also log what it does to stderr. See `nutgraph(1)` for the details.
 
 ## License
 
-BSD 2-Clause; see [LICENSE](LICENSE).
+BSD 2-Clause. See [LICENSE](LICENSE).

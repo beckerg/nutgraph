@@ -1,7 +1,7 @@
 .\" Copyright (c) 2026 Greg Becker.  All rights reserved.
 .\" See the LICENSE file for the terms (BSD 2-Clause).
 .\"
-.Dd December 29, 2026
+.Dd December 31, 2026
 .Dt NUTGRAPH 1
 .Os
 .Sh NAME
@@ -24,118 +24,213 @@
 reads the variables of one or more uninterruptible power supplies from
 Network UPS Tools
 .Pq NUT
-servers and graphs them in a window as they come in.
+and graphs them live, in a window.
 It talks to
 .Xr upsd 8
-over the network, so it works with every UPS that NUT supports, from any
-vendor, local or on another host.
-.Pp
-Each UPS gets a graph of its own, with one panel per unit:
-watts and volt-amperes share a panel, then percent, volts, amperes, hertz,
-temperatures
+over the network.
+So it works with every UPS that NUT supports, from any vendor, on the local
+machine or on another host.
+.Ss The graphs
+Each UPS gets a graph of its own, with one panel per unit.
+Watts and volt-amperes share a panel.
+Then come percent, volts, amperes, hertz, temperatures
 .Pq converted to degrees Fahrenheit
 and times
-.Pq converted to minutes ;
-anything else goes in a last panel.
+.Pq converted to minutes .
+Anything else goes in a last panel.
 A variable has the same color in every UPS's graph.
-The legend shows the latest values, or, with the pointer over a graph, the
-values at its time, marked by a line over each graph.
-The time axis has the start of the time window at its left end and now at
-its right, and round times between them.
-The Style choice in the sidebar draws the readings as lines from one to
-the next, with a dot on each once they are far enough apart to tell; as
-steps, each reading holding until the next; or as dots alone, nothing
-claimed between readings.
-Auto, the default, draws dots while the readings are a pixel or more apart
-on the average, and steps once they crowd closer, as in a long time window;
-near the switch a graph keeps what it has, so it doesn't flicker between
-the two.
-Where more readings fall in one pixel column than it can show, they make one
-stroke from the lowest to the highest in any style.
 .Pp
-The sidebar lists each UPS, with where it is if known, the time of its last
-reading, and its variables in sections by category
-.Pq battery , input , output , ups ... .
-A UPS and its sections open and close with a click; tick a variable to graph
-it.
-In the graphs, a click on the triangle before a UPS's name, or on the name,
-folds its graph away and leaves its title line, with its power and cost;
-another shows it again.
-With all of them folded, the window is a list of what each UPS draws.
-Between a UPS's name and its power, its title line gives its status, with
-its battery's charge while it is on battery or charging, and voltage (the
-line's on mains, its own output's on battery), its load and its runtime,
-each in a column the lines share: dim while it is plainly online; in the
-text's color while it corrects the voltage or runs on bypass, with
+The legend shows the latest values.
+With the pointer over a graph, it shows the values at the pointer's time
+instead, and a line over each graph marks that time.
+.Pp
+The time axis shows the start of the time window at its left end and now at
+its right, with round times in between.
+It sits right under the last graph shown, or at the bottom of the window
+with
+.Li axis=bottom
+in the settings.
+.Pp
+The Style choice in the sidebar draws the readings in one of four ways.
+Lines join one reading to the next, with a dot on each once the readings
+are far enough apart to tell.
+Steps hold each reading until the next.
+Dots show the readings alone and claim nothing between them.
+Auto, the default, draws dots while the readings are at least a pixel apart
+on average, and steps once they crowd closer, as in a long time window.
+Near the switch, a graph keeps what it has, so it doesn't flicker between
+the two.
+In every style, where more readings fall into one pixel column than it can
+show, they make one stroke from the lowest to the highest.
+.Ss The title lines
+Each graph's title line gives the UPS's name, its maker and model, its
+status, and its average power and cost.
+The status shows, each in a column all the title lines share:
+.Bl -bullet
+.It
+The state, with the battery's charge while the UPS is on battery or
+charging.
+.It
+The voltage: the line's while on mains, and the UPS's own output while on
+battery.
+.It
+The load and the runtime.
+.El
+.Pp
+Where the lines are short, the voltage is left out first, then the load,
+then the runtime.
+.Pp
+The status is dim while the UPS is plainly online.
+It is in the text's color while the UPS corrects the voltage or runs on
+bypass.
 .Dq charging
-in dim red while its battery fills; and in bold red that turns light for a
-second in every five while it is on battery, low, shutting down,
-overloaded, its output off, or its battery needs replacing.
-Where the lines are short, the voltage goes first, then the load, then
-the runtime.
-Every reading fetches all of a UPS's numeric variables, so a variable ticked
-later shows its history from the start.
+shows in dim red while the battery fills.
+The status turns bold red, and light for one second in every five, while
+the UPS is on battery, low, shutting down, overloaded, has its output off,
+or needs a new battery.
+.Pp
+A click on the triangle before a UPS's name, or on the name, folds its
+graph away.
+Its title line stays, with its power and cost.
+Another click shows the graph again.
+With every graph folded, the window is a list of what each UPS draws.
+.Ss The sidebar
+At the top of the sidebar are the Interval, the Range and the Style.
+Below them is each UPS, with its location if known, the time of its last
+reading, and its last 30 days
+.Pq see Sx Power and cost .
+Its variables follow in sections by category, such as battery, input,
+output and ups.
+A UPS and its sections open and close with a click.
+A tick graphs a variable.
+Every reading fetches all of a UPS's numeric variables, so a variable
+ticked later shows its history from the start.
+The tooltip of a UPS shows its device and serial number, and the idle power
+used for it.
+.Ss Reading the UPSes
+Each UPS is read by a thread of its own, so one that doesn't answer doesn't
+hold up the others.
+.Pp
 With the interval at
 .Cm auto ,
-each UPS learns how often its values really change: it is read fast
-.Pq at its driver's pollinterval, 2 seconds for most
-for ten minutes, and from then on as often as its fastest variable changes
-(the gap that the shortest fifth of that variable's gaps between changes
-fall below, never its shortest, so an odd quick change doesn't count), no shorter than the
-pollinterval and no longer than the driver's pollfreq, by when every value
-is fresh.
-Most USB drivers refresh power and voltages only that often, every 12 or 30
-seconds, so this reads a UPS several times less often than every 2 seconds
-and misses nothing.
-If no variable has changed five times by then, the UPS goes on learning
-until one has.
-The sidebar shows each UPS's interval, or that it is learning and for how
+the default, each UPS learns how often its values really change.
+For its first ten minutes it is read fast, at its driver's pollinterval
+.Pq 2 seconds for most drivers .
+After that it is read as often as its fastest variable changes.
+That interval is the one under which the shortest fifth of the variable's
+gaps between changes fall, so an odd quick change doesn't count.
+It is never shorter than the driver's pollinterval, and never longer than
+its pollfreq, by which time every value is fresh.
+Most USB drivers refresh power and voltages only every 12 or 30 seconds.
+So this reads a UPS several times less often than every 2 seconds, and
+misses nothing.
+If no variable has changed five times by the end of the ten minutes, the UPS
+keeps learning until one has.
+The sidebar shows each UPS's interval, or that it is learning, and for how
 much longer.
-A new device under a UPS's name, or the interval set to
+.Pp
+The learning starts over for a new device under a UPS's name.
+It also starts over when the interval is set back to
 .Cm auto
-again more than a minute after leaving it, starts the learning over; back
-within the minute, what was learned stays.
+more than a minute after leaving it.
+Back within the minute, what was learned stays.
+.Pp
 The readings are kept for a day, or as many days as
 .Fl k
-says, in memory and in a history file per UPS and day, which
+or
+.Li keep
+says.
+They are kept in memory and in a history file per UPS and day, which
 .Nm
-reads back in at the next start: the graphs go on across restarts, with a
-gap for the time it was not running, and an outage keeps the time it began.
-.Pp
-A UPS that does not answer, because its host or
+reads back in at the next start.
+So the graphs continue across restarts, with a gap for the time
+.Nm
+wasn't running, and an outage keeps the time it began.
+.Ss A UPS that doesn't answer
+A UPS may not answer because its host or
 .Xr upsd 8
-is down or its driver lost the UPS, turns red in the sidebar and over its
-graph, with
+is down, or because its driver lost the UPS.
+It then turns red in the sidebar and over its graph, with
 .Dq not answering since
-the time of its last good reading, and the date too from the next day on
-.Pq over the graph, centered, flashing light every five seconds ;
-not
+and the time of its last good reading
+.Pq and from the next day on, its date .
+Over the graph, the message is centered and turns light once every five
+seconds.
+It doesn't say
 .Dq down ,
-since the UPS itself may be fine;
-the error itself shows when the pointer rests on its name.
-Its lines break there and its legend shows a dash until it answers again;
+since the UPS itself may be fine.
+With the pointer on its name, the sidebar shows the error itself.
+Its lines break there, and its legend shows a dash.
 .Nm
-asks it every interval.
-Each UPS is read by a thread of its own, so one that does not answer does
-not hold up the others.
-A UPS that has not answered yet gets a placeholder graph, its name over an
-empty panel, so the layout does not jump when it does.
+keeps asking every interval, and the UPS picks up by itself when it answers
+again.
 .Pp
-Outages show as bands behind the lines: light red where a UPS did not
-answer, hatched grey where
+A UPS that hasn't answered yet gets a placeholder graph, its name over an
+empty panel, so the layout doesn't jump when it does.
+.Pp
+Outages show as bands behind the lines: light red where a UPS didn't
+answer, and hatched grey where
 .Nm
-was not running.
-With the pointer over one, a box says which it was, from when to when and
-how long.
+wasn't running.
+With the pointer over a band, a box tells which it was, from when to when,
+and for how long.
 .Pp
-The graph's title gives the UPS's maker and model after its name, and its
-tooltip in the sidebar the serial number.
 If another device starts answering under a UPS's name, because cables were
-switched or the UPS replaced, its lines break there and a dashed orange line
-marks the change.
+switched or the UPS was replaced, its lines break there and a dashed orange
+line marks the change.
 A variable the UPS stops reporting gets a gap too, and a dash in the legend.
+.Ss Power and cost
+The power in each title line is the UPS's average power over the time
+window, at the wall, with its standard error.
+It comes from input.realpower if the UPS reports it, which is the power at
+the wall.
+Otherwise it comes from ups.realpower, the UPS's output, times
+.Li overhead
+for the UPS's own losses, plus
+.Li idle
+for what the UPS itself draws.
 .Pp
-The options are as follows:
+A UPS that says 0 W but some VA (ups.power) has a load too small for its
+watt meter.
+Then, as for a UPS that reports only VA, its VA times
+.Li pf
+counts instead.
+A UPS without either counts its load times ups.realpower.nominal.
+Both are estimates.
+A measured figure follows its label with =
+.Pq Do avg 1h = 980W Dc , Do 30d = 12 kWh Dc ,
+and an estimate with \(~~
+.Pq Dq avg \(~~ 120W .
+.Pp
+.Nm
+also graphs the power at the wall as a variable of its own, wall.realpower,
+in the section wall.
+.Pp
+With
+.Li cost ,
+the price of a kWh, the title line also shows what the power comes to per
+day and per month, after
+.Li currency .
+Without it, the title line shows the average power and the kWh a day.
+.Pp
+Under each UPS, the sidebar shows its last 30 days, from its energy log:
+the energy at the wall, its cost, and in parentheses how much of the 30
+days the readings cover
+.Pq Dq 12 kWh \(pc \(Do1.92 (29.6d) .
+Gaps don't count.
+The tooltip says the same in words
+.Pq Dq Last 30 days: 250 Wh used in 2.2 hours of readings, costing \(Do0.04 .
+.Pp
+With two or more UPSes, a bold line above the graphs shows their sum.
+On its right is their average power over the time window
+.Pq Dq avg 1h = ,
+with their errors added as squares.
+On its left, where there is room, is their energy and cost over the last
+30 days
+.Pq Dq total 30d = .
+With the pointer on either half, a tooltip shows the figures as a table,
+with a row for each UPS in the total and one for the total.
+.Sh OPTIONS
 .Bl -tag -width "-o vars"
 .It Fl h
 Print the usage and exit.
@@ -144,21 +239,20 @@ Seconds between readings, 1 to 3600, or
 .Cm auto
 .Pq the default ,
 where each UPS is read as often as its driver refreshes its values.
-It can also be changed in the window, under Interval, where a number typed
-in is seconds unless followed by
+The interval can also be changed in the window, under Interval.
+A number typed in there is seconds, unless followed by
 .Li m
 or
 .Li h
-.Pq Li 90 , Li 2m , Li 1h ,
-and
+.Pq Li 90 , Li 2m , Li 1h .
 .Cm auto
-is one step below a second, or typed in.
+is one step below a second, and can also be typed.
 .It Fl k Ar days
 Days of history kept, 1 to 7
 .Pq default 1 .
-The time window offers as many days as are kept.
+The Range offers as many days as are kept.
 .It Fl o Ar vars
-Variables ticked at start, separated by commas
+Variables ticked at the start, separated by commas
 .Pq default Li ups.realpower,ups.power .
 A UPS that reports neither gets
 .Li ups.load
@@ -166,31 +260,44 @@ ticked instead.
 .It Fl V
 Print the version, and the git commit it was built from, and exit.
 .It Fl v
-More verbose, for debugging; given again, more so.
+More verbose, for debugging.
+Given again, more so.
+.Pp
 With
-.Fl v
-a line centered at the bottom of the graph pane shows how
+.Fl v ,
+a line at the bottom of the graph pane shows how
 .Nm
-is doing: the frames a second and the milliseconds a frame takes, over the
-last five seconds; the timer for redrawing as time passes, and whether it
-waits for the time axis or a blink (none with every graph folded and
-nothing blinking); and over the last minute its wake-ups
-a second
-.Pq voluntary context switches
-and its CPU, in percent of one core; and the readings it holds.
+is doing:
+.Bl -bullet
+.It
+The frames a second and the milliseconds a frame takes, over the last five
+seconds.
+.It
+The timer for redrawing as time passes, and whether it waits for the time
+axis or for a blink.
+With every graph folded and nothing blinking, there is no timer.
+.It
+The wake-ups a second (voluntary context switches) and the CPU, in percent
+of one core, over the last minute.
+.It
+The readings held in memory.
+.El
+.Pp
 With
-.Fl vv
-it logs to standard error as well: each reading, with how long it took, a
-UPS not answering, an interval learned, the settings read again and the
-state saved; with
-.Fl vvv
-also each frame and each timer, and each change of a UPS's interval.
+.Fl vv ,
+.Nm
+also logs to standard error: each reading with how long it took, a UPS not
+answering, an interval learned, the settings read again, and the state
+saved.
+With
+.Fl vvv ,
+it logs each frame, each timer and each change of a UPS's interval as well.
 .It Fl w Ar mins
 Minutes of history shown
 .Pq default 60 .
-The window offers 5 minutes up to the history kept, under Range, and the
-mouse wheel over the graphs steps through them: up for a shorter range, down
-for a longer one.
+The window offers 5 minutes up to the history kept, under Range.
+The mouse wheel over the graphs steps through the ranges: up for a shorter
+one, down for a longer one.
 .El
 .Pp
 Each
@@ -206,253 +313,228 @@ With no
 .Ar ups
 given,
 .Nm
-graphs the UPSes in its settings, else those from the last run, or, the
-first time, every UPS that
+graphs the UPSes in its settings, else those from the last run.
+The first time, it graphs every UPS that
 .Xr upsd 8
 on localhost knows.
 .Pp
 Only one
 .Nm
-runs per desktop session: starting another brings the running one's window
-to the front, and its arguments are ignored.
+runs per desktop session.
+Starting another brings the running one's window to the front, and the new
+one's arguments are ignored.
 .Sh FILES
 .Bl -tag -width Ds
 .It Pa ~/.config/nutgraph/nutgraph.conf
-The settings, which only you write
-.Pq or under Ev XDG_CONFIG_HOME :
+The settings
+.Pq or under Ev XDG_CONFIG_HOME .
+Only you write this file.
 .Nm
-reads them at the start and takes a change to them over while it runs, but
-never writes the file.
-In its
+reads it at the start, and notices a change while it runs.
+Most changes take effect at once.
+A new UPS list, theme, arrows or keep takes effect at the next start.
+A UPS list or
+.Fl k
+on the command line overrides the settings.
+.Pp
+The
 .Li [nutgraph]
-section:
-.Li ups ,
-the UPSes, separated by semicolons
-.Pq default: those from the last run, or all on localhost ;
-.Li keep ,
-the days of history kept
-.Pq 1 to 7, default 1 ;
-.Li axis ,
-.Cm graphs
-.Pq the default ,
-the time axis right under the last graph shown, the folded ones after it,
-or
-.Cm bottom ,
-at the bottom of the window;
-.Li bands ,
-how much of a graph's height its outage bands fill, centered, in percent
-.Pq 10 to 100, default 85 ;
-.Li theme ,
+section has:
+.Bl -tag -width "overhead"
+.It Li ups
+The UPSes, separated by semicolons.
+Without it, those from the last run, or every UPS on localhost.
+.It Li keep
+The days of history kept, 1 to 7
+.Pq default 1 .
+.It Li cost
+The price of a kWh, for the costs shown.
+.It Li currency
+What goes before a cost
+.Pq default Li \(Do .
+.It Li overhead
+The power at the wall over the UPS's output, for the UPS's own losses, 1
+to 2
+.Pq default 1 .
+A power meter at the UPS's plug, compared with ups.realpower, gives it.
+Measure
+.Li idle
+first.
+Then
+.Li overhead
+is what is left over, divided by ups.realpower.
+.It Li bands
+How much of a graph's height its outage bands fill, centered, in percent
+.Pq 10 to 100, default 85 .
+.It Li theme
 .Cm auto
 .Pq the default ,
 .Cm light
 or
-.Cm dark :
-with
-.Cm auto
-the graphs are drawn dark when the GTK theme is, and otherwise
+.Cm dark .
+With
+.Cm auto ,
+the graphs follow the GTK theme: dark with a dark theme, and light with a
+light one.
 .Cm light
 or
 .Cm dark
-sets them, and asks GTK for the theme's dark variant or not for the rest of
-the window;
-and
-.Li arrows ,
+sets them, and asks GTK for the theme's light or dark variant for the
+rest of the window.
+.It Li axis
+.Cm graphs
+.Pq the default
+puts the time axis right under the last graph shown, with any folded UPSes
+after it under the axis.
+.Cm bottom
+puts it at the bottom of the window.
+.It Li arrows
 .Cm cached
 .Pq the default
-or
-.Cm theme :
-the arrows in the sidebar from the icon theme's files, looked up once and
-again when the icon theme changes, or as the theme has them, which GTK 3
-looks up again each time it draws them (and every few seconds checks all
-its icon directories for changes).
-With
-.Li cost ,
-the price of a kWh, each graph's title shows the UPS's average power over
-the time window, with its standard error, and what it comes to per day and
-month, after
-.Li currency
-.Pq default Li \(Do ;
-without it, the average power and kWh a day.
-With two or more UPSes, a line in bold above the graphs adds them up, with
-their errors added as squares, its average named by the window
-.Pq Dq avg 1h = ,
-and on its left their last 30 days added up
-.Pq Dq total 30d = ,
-where there is room: their energy added up, and what it cost.
-With the pointer on either half, a tooltip shows it as a table, a row
-for each UPS in the total and the total.
-The power is input.realpower if the UPS reports it, the power at the wall;
-else ups.realpower, its output, times
-.Li overhead
-.Pq 1 to 2, default 1
-for the UPS's own losses, which a power meter at the UPS's plug against
-ups.realpower gives; an
-.Li overhead
-in a UPS's own section overrides it for that UPS.
-Where a UPS says 0 W but some VA (ups.power), a load too small for its
-watt meter, or reports only VA, the VA times
-.Li pf
-.Pq in its section, default 0.5, as for small power supplies
-counts instead; without either, its load times ups.realpower.nominal.
-Both are marked as estimates: a measured figure follows its label with =
-.Pq Do avg 1h = 980W Dc , Do 30d = 12 kWh Dc ,
-an estimate with \(~~
-.Pq Dq avg \(~~ 120W .
-.Nm
-graphs that power too, as its own variable wall.realpower, in the section
-wall: what the UPS draws at the wall in each reading, from the same source,
-with
-.Li overhead
-and
-.Li idle .
-.Li idle
-in a UPS's section adds what the UPS itself draws, in W, which stays the
-same whatever the load: the power meter at its plug with nothing plugged
-into the UPS, on mains and done charging.
+takes the sidebar's arrows from the icon theme's files once, and again when
+the icon theme changes.
+.Cm theme
+leaves them to GTK 3, which looks them up again each time it draws them,
+and every few seconds checks all its icon directories for changes.
+.El
+.Pp
+A UPS's own section, such as
+.Li [ups eaton5s] ,
+has:
+.Bl -tag -width "overhead"
+.It Li location
+Where the UPS is, shown after its name in the sidebar.
+Without it, the UPS's device.location, if its NUT host has one
+.Pq Li override.device.location No in Xr ups.conf 5 .
+.It Li overhead
+The UPS's own overhead, in place of the global one.
+.It Li idle
+What the UPS itself draws, in W, whatever the load.
+Measure it with a power meter at the UPS's plug, with nothing plugged into
+the UPS, on mains and done charging.
 Without it,
 .Nm
 takes the value for the UPS's model
 .Pq device.model
 from
 .Pa ups-idle.csv ,
-if it is there.
-The wall's power is then ups.realpower times
-.Li overhead ,
-plus
-.Li idle ;
-measure
-.Li idle
-first, then
-.Li overhead
-is what is left over divided by ups.realpower.
-.Li location
-in a UPS's section says where it is, shown after its name in the sidebar;
-without it, the UPS's device.location if its NUT host has one
-.Pq Li override.device.location No in Xr ups.conf 5 .
-.Li total=false
-in a UPS's section leaves it out of the totals in the bold line above the
-graphs, its window and its 30 days, for a load that is counted
-already in another: a machine whose BMC reports its power, on an outlet of
-a metered PDU that is in the list as well.
-Its own graph, title line and 30 days stay; the sidebar says
+if the model is there.
+.It Li pf
+The power factor for the UPS's VA, where its watt meter reads 0
+.Pq default 0.5, as for small power supplies .
+.It Li total=false
+Leaves the UPS out of the totals in the bold line above the graphs, both
+the window's and the 30 days'.
+This is for a load counted already in another, such as a machine whose BMC
+reports its power while it hangs on a metered PDU that is in the list too.
+The UPS's own graph, title line and 30 days stay, and the sidebar says
 .Dq not in total
 after its name.
-.Li critical=false
-in a UPS's section makes it no alarm: when it stops answering, its name
-stays as it is and
+.It Li critical=false
+Makes the UPS raise no alarm, for a device whose power is switched off on
+purpose, such as a lab machine at night.
+When it stops answering, its name stays as it is, and
 .Dq not answering since
-shows in dim red, without blinking, and a critical status of its shows
-the same way; for a device whose power is switched off on purpose, a lab
-machine at night.
-A change to the file takes effect at once, axis included, but for the UPS
-list, theme, arrows and keep, which count from the next start.
-A UPS list or
-.Fl k
-on the command line overrides the settings'.
+shows in dim red, without blinking.
+A critical status of its shows the same way.
+.El
 .It Pa ~/.local/state/nutgraph/state
 What
 .Nm
-remembers itself, which you need not touch
-.Pq or under Ev XDG_STATE_HOME :
-the interval, the time window, the style, the window's size and position
-(the position only if it is still on a monitor), the UPSes from the last run,
-and for each UPS the variables ticked, the sections open, the device it
-was last seen to be and the interval it learned.
-Written a second after each change and when
+remembers itself
+.Pq or under Ev XDG_STATE_HOME .
+There is no need to touch it.
+It holds the interval, the time window, the style, the window's size and
+position (the position only if it is still on a monitor), and the UPSes
+from the last run.
+For each UPS, it holds the variables ticked, the sections open, the device
+it was last seen to be, and the interval it learned.
 .Nm
-ends, so a crash loses at most the last second.
+writes it a second after each change and when it ends, so a crash loses at
+most the last second.
 .Fl i ,
 .Fl o
 or
 .Fl w
 on the command line overrides it.
+.Pp
 An older
 .Nm
 kept all this in
-.Pa nutgraph.conf ;
-the first start of a newer one moves it here, drops the settings the older
-one wrote there at their defaults, and keeps the old file as
+.Pa nutgraph.conf .
+The first start of a newer one moves it here, and drops the settings the
+older one wrote there at their defaults.
+It keeps the old file as
 .Pa nutgraph.conf.pre-state .
 .It Pa ~/.local/share/nutgraph/ Ns Ar ups Ns Pa / Ns Ar YYYY-MM-DD Ns Pa .csv
 The readings of a UPS on a day.
 A header line names the variables
-.Pq Li time,battery.charge,... ,
-then each reading is a line of the time
+.Pq Li time,battery.charge,... .
+Then each reading is a line of the time
 .Pq seconds since the epoch
 and the values.
-.Li DOWN
-is a reading that failed, with the error,
-.Li STOP
-the end of
-.Nm
-.Pq its window closed, or a signal
-and
-.Li START
-a start,
-and
-.Li DEVICE
-the device answering under the UPS's name
-.Pq maker, model and serial number ,
-at the top of each file and whenever it changes.
+Some lines are marks:
+.Bl -tag -width "DEVICE"
+.It Li DOWN
+A reading that failed, with the error.
+.It Li STOP
+The end of
+.Nm ,
+when its window closed or on a signal.
+.It Li START
+A start.
+.It Li DEVICE
+The device answering under the UPS's name (maker, model and serial
+number), at the top of each file and whenever it changes.
+.El
+.Pp
 Files older than the history kept are deleted.
-.It Pa /usr/local/share/nutgraph/ups-idle.csv
-What UPS models draw themselves at the wall, in W, as lines of the model
-as NUT reports it, the W and the source, for UPSes without an
-.Li idle
-of their own.
-Only verified values: the 0 % load power of an ENERGY STAR listing under
-exactly that model, or a power meter at a UPS with nothing plugged into it.
-The tooltip of a UPS in the sidebar says which
-.Li idle
-it uses and where it comes from.
-A
-.Pa ups-idle.csv
-next to the program comes first, so a build runs with its own without
-being installed.
 .It Pa ~/.local/share/nutgraph/ Ns Ar ups Ns Pa /energy.csv
-The UPS's energy per day, kept for good: a line of the date, the Wh
+The UPS's energy per day, kept for good.
+Each line has the date, the Wh
 .Pq before the overhead ,
-the seconds of readings that day, and where the power came from
-.Pf ( Li i
+the seconds of readings that day, and the source of the power:
+.Li i
 for input.realpower,
 .Li r
 for ups.realpower,
 .Li v
 for its VA times
 .Li pf ,
+or
 .Li l
-for its load times its nominal power).
-The sidebar shows the last 30 days under each UPS: their energy with the
-overhead, its cost with
-.Li cost
-set, and in parentheses how much of the 30 days the readings cover; gaps
-are not counted.
-There the line says no more
-.Pq Dq 12 kWh \(pc \(Do1.92 (29.6d) ;
-its tooltip says it in words
-.Pq Dq Last 30 days: 250 Wh used in 2.2 hours of readings, costing \(Do0.04 .
-The bold line above the graphs adds them up.
-Written every ten minutes and when
+for its load times its nominal power.
 .Nm
-ends.
+writes it every ten minutes and when it ends.
+.It Pa /usr/local/share/nutgraph/ups-idle.csv
+What UPS models draw themselves at the wall, for UPSes without an
+.Li idle
+of their own.
+Each line has the model as NUT reports it, the W, and the source.
+It has only verified values: the 0% load power of an ENERGY STAR listing
+for exactly that model, or a power meter at a UPS with nothing plugged into
+it.
+A
+.Pa ups-idle.csv
+next to the program comes first, so a build runs with its own copy without
+being installed.
 .El
 .Sh EXAMPLES
 Graph the local UPS
 .Dq eaton5s
 and the UPS
 .Dq cp1500
-on host
+on the host
 .Dq gw ,
 reading every 5 seconds:
 .Pp
 .Dl nutgraph -i 5 eaton5s cp1500@gw
 .Pp
-To read a UPS on another host,
+To read a UPS on another host, its
 .Xr upsd 8
-there has to listen on a reachable address
-.Pq Cm LISTEN No in Xr upsd.conf 5 ;
-reading needs no login.
+has to listen on an address you can reach
+.Pq Cm LISTEN No in Xr upsd.conf 5 .
+Reading needs no login.
 .Sh SEE ALSO
 .Xr upsd.conf 5 ,
 .Xr upsc 8 ,
