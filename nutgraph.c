@@ -287,6 +287,8 @@ static int          frame_next;
 static guint        tick_ms;
 static const char  *tick_why = "";
 static gboolean     graphs_shown = TRUE;    /* not all folded away */
+static gboolean     axis_graphs = TRUE;     /* the axis under the last graph */
+static double       stats_y;                /* -v: its line, at the bottom */
 
 static void vlog(int level, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
 
@@ -812,20 +814,29 @@ ups_hand_conf(GKeyFile *kf, int u)
 }
 
 /* The settings that take effect at once, from kf (NULL for none): the cost,
- * the currency, the overhead, the outage bands, and each UPS's own.
+ * the currency, the overhead, the outage bands, where the time axis goes,
+ * and each UPS's own.
  */
 static void
 conf_apply(GKeyFile *kf)
 {
     double d;
+    char *str;
     int u, v;
 
     cost = 0;
     overhead = 1.0;
     bandpct = 85;
+    axis_graphs = TRUE;
     g_free(currency);
     currency = NULL;
     if (kf != NULL) {
+        /* axis=bottom: at the bottom of the window, not under the graphs */
+        if ((str = g_key_file_get_string(kf, "nutgraph", "axis",
+            NULL)) != NULL) {
+            axis_graphs = strcmp(str, "bottom") != 0;
+            g_free(str);
+        }
         if ((d = g_key_file_get_double(kf, "nutgraph", "cost", NULL)) > 0)
             cost = d;
         if ((d = g_key_file_get_double(kf, "nutgraph", "overhead",
@@ -4216,7 +4227,9 @@ draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
     gboolean has[MAXUPS][NGROUPS];
     gboolean empty[MAXUPS];
     double width, height, top, bottom, ph, py, x, tstep, tick, gtop, off;
-    int npanels, ntitles, u, g;
+    double axisrow;
+    int npanels, ntitles, u, g, lastshown;
+    gboolean moved = FALSE;          /* axis=graphs: the axis placed */
     char tbuf[16];
     cairo_text_extents_t te;
     struct tm tm;
@@ -4347,10 +4360,23 @@ draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
         }
     }
 
-    /* The time axis under the graphs, and with -v a line under it */
-    bottom = height - 28 - (verbose >= 1 ? 14 : 0);
+    /* The time axis under the graphs: right under the last graph shown, the
+     * folded ones after it under the axis, or with axis=bottom at the bottom
+     * of the window (the same height either way); with -v a line at the
+     * very bottom, wherever the axis is
+     */
+    axisrow = 28;
+    bottom = height - axisrow - (verbose >= 1 ? 14 : 0);
     ph = npanels == 0 ? 0 :
         (bottom - top - ntitles * 22.0 - (ntitles - 1) * GRAPH_GAP) / npanels;
+    lastshown = -1;
+    for (u = 0; axis_graphs && u < nups; u++) {
+        any = empty[u];
+        for (g = 0; g < NGROUPS; g++)
+            any = any || has[u][g];
+        if (any && !upss[u].folded)
+            lastshown = u;
+    }
     /* The pointer counts only over a graph, as the last frame drew them, not
      * over the title lines or between graphs
      */
@@ -4370,6 +4396,11 @@ draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
             any = any || has[u][g];
         if (!any)
             continue;
+        if (lastshown >= 0 && u > lastshown && !moved) {
+            bottom = py;            /* axis=graphs: the axis here */
+            py += axisrow;
+            moved = TRUE;
+        }
         if (py > top)
             py += GRAPH_GAP;        /* space between graphs */
 
@@ -4517,6 +4548,7 @@ draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
         draw_span_info(cr, &f, u, gtop, py);
     }
 
+    stats_y = height - 6;           /* -v: at the very bottom */
     graphs_shown = npanels > 0;
     if (npanels == 0)
         return FALSE;               /* all folded: no graphs to time */
@@ -4606,13 +4638,13 @@ draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
     return FALSE;
 }
 
-/* -v: under the time axis, centered under the graphs, how nutgraph is doing:
- * frames a second and the milliseconds a frame takes, the timer for
- * redrawing as time passes (and what it waits for), its wake-ups a second
- * and CPU, and the readings it holds
+/* -v: at the bottom of the window, centered under the graphs, how nutgraph
+ * is doing: frames a second and the milliseconds a frame takes, the timer
+ * for redrawing as time passes (and what it waits for), its wake-ups a
+ * second and CPU, and the readings it holds
  */
 static void
-draw_stats(cairo_t *cr, double width, double height)
+draw_stats(cairo_t *cr, double width)
 {
     cairo_text_extents_t te;
     struct series *s;
@@ -4641,7 +4673,7 @@ draw_stats(cairo_t *cr, double width, double height)
     rgb(cr, pal->dim);
     cairo_text_extents(cr, line, &te);
     cairo_move_to(cr, MAX((64 + width - 16 - te.x_advance) / 2, 4),
-                  height - 6);
+                  stats_y);
     cairo_show_text(cr, line);
 }
 
@@ -4657,8 +4689,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
         tick_plan();                /* folded away or back: an axis or not */
     f->took = MAX(g_get_monotonic_time() - f->t, 1);
     if (verbose >= 1)
-        draw_stats(cr, gtk_widget_get_allocated_width(w),
-                   gtk_widget_get_allocated_height(w));
+        draw_stats(cr, gtk_widget_get_allocated_width(w));
     vlog(3, "frame drawn in %.1f ms", f->took / 1000.0);
     return FALSE;
 }

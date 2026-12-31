@@ -169,7 +169,7 @@ Print the version, and the git commit it was built from, and exit.
 More verbose, for debugging; given again, more so.
 With
 .Fl v
-a line centered under the time axis shows how
+a line centered at the bottom of the graph pane shows how
 .Nm
 is doing: the frames a second and the milliseconds a frame takes, over the
 last five seconds; the timer for redrawing as time passes, and whether it
@@ -232,6 +232,13 @@ the UPSes, separated by semicolons
 .Li keep ,
 the days of history kept
 .Pq 1 to 7, default 1 ;
+.Li axis ,
+.Cm graphs
+.Pq the default ,
+the time axis right under the last graph shown, the folded ones after it,
+or
+.Cm bottom ,
+at the bottom of the window;
 .Li bands ,
 how much of a graph's height its outage bands fill, centered, in percent
 .Pq 10 to 100, default 85 ;
@@ -338,8 +345,8 @@ stays as it is and
 shows in dim red, without blinking, and a critical status of its shows
 the same way; for a device whose power is switched off on purpose, a lab
 machine at night.
-A change to the file takes effect at once, but for the UPS list, theme,
-arrows and keep, which count from the next start.
+A change to the file takes effect at once, axis included, but for the UPS
+list, theme, arrows and keep, which count from the next start.
 A UPS list or
 .Fl k
 on the command line overrides the settings'.
