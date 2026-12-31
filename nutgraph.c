@@ -71,6 +71,7 @@
  * ones.  A UPS starts folded unless it was left open.
  */
 #include <sys/types.h>
+#include <sys/stat.h>
 
 #include <ctype.h>
 #include <err.h>
@@ -252,6 +253,10 @@ static GtkWidget   *mainwin, *mainpaned, *rangebox, *sidebox;
 static GtkWidget   *totallabel;        /* all the UPSes' last 30 days */
 static gboolean     vflag;                  /* -v given: it beats saved ticks */
 static char        *conf_path;
+static GKeyFile    *conf_base;         /* the config as last read or written */
+static struct stat  conf_st;           /* and its file then */
+static gboolean     conf_st_ok;
+static gboolean     ups_kept;          /* the UPS list was edited by hand */
 static int          keep = 1;               /* -k: days of history kept */
 static gint64       history = 24 * 60 * 60; /* seconds of readings kept */
 static guint        save_pending;
@@ -617,6 +622,109 @@ want(int ups, const char *var)
 
 /* The defaults, in ~/.config/nutgraph/nutgraph.conf */
 
+/* Note the config file as nutgraph read or wrote it, to tell a later change
+ * by hand.
+ */
+static void
+conf_mark(void)
+{
+    conf_st_ok = conf_path != NULL && stat(conf_path, &conf_st) == 0;
+}
+
+/* Whether the config file changed since nutgraph last read or wrote it.
+ */
+static gboolean
+conf_changed(void)
+{
+    struct stat st;
+
+    if (conf_path == NULL || stat(conf_path, &st) != 0)
+        return FALSE;
+    return !conf_st_ok || st.st_ino != conf_st.st_ino ||
+        st.st_size != conf_st.st_size ||
+        st.st_mtim.tv_sec != conf_st.st_mtim.tv_sec ||
+        st.st_mtim.tv_nsec != conf_st.st_mtim.tv_nsec;
+}
+
+/* A UPS's settings that are only ever set by hand: its overhead, its own
+ * draw, its small loads' power factor, its location.  A key that isn't there
+ * is unset.
+ */
+static void
+ups_hand_conf(GKeyFile *kf, int u)
+{
+    char *group;
+    double d;
+
+    group = g_strdup_printf("ups %s", upss[u].spec);
+    d = g_key_file_get_double(kf, group, "overhead", NULL);
+    upss[u].overhead = d >= 1 && d <= 2 ? d : 0;    /* its own, measured */
+    d = g_key_file_get_double(kf, group, "idle", NULL);
+    upss[u].idle = d > 0 && d <= 1000 ? d : 0;      /* its own draw */
+    d = g_key_file_get_double(kf, group, "pf", NULL);
+    upss[u].pf = d > 0 && d <= 1 ? d : 0;           /* its small loads' */
+    g_free(upss[u].location);
+    upss[u].location = g_key_file_get_string(kf, group, "location", NULL);
+    if (upss[u].location != NULL && *g_strstrip(upss[u].location) == '\0') {
+        g_free(upss[u].location);
+        upss[u].location = NULL;
+    }
+    g_free(group);
+}
+
+/* The config was edited by hand while nutgraph ran: take over what is only
+ * ever set by hand (the cost, currency, overhead, bands, theme, and each
+ * UPS's own), so saving doesn't undo it; keep a changed UPS list for the next
+ * start; and keep the file's comments and anything nutgraph doesn't know.
+ */
+static void
+conf_reread(void)
+{
+    GKeyFile *kf;
+    char **specs, *str;
+    double d;
+    int u, v;
+
+    kf = g_key_file_new();
+    if (!g_key_file_load_from_file(kf, conf_path, G_KEY_FILE_KEEP_COMMENTS,
+        NULL)) {
+        g_key_file_free(kf);
+        return;
+    }
+    if (conf_base != NULL)
+        g_key_file_free(conf_base);
+    conf_base = kf;
+
+    d = g_key_file_get_double(kf, "nutgraph", "cost", NULL);
+    cost = d > 0 ? d : 0;
+    d = g_key_file_get_double(kf, "nutgraph", "overhead", NULL);
+    overhead = d >= 1 && d <= 2 ? d : 1.0;
+    g_free(currency);
+    currency = g_key_file_get_string(kf, "nutgraph", "currency", NULL);
+    if ((v = g_key_file_get_integer(kf, "nutgraph", "bands", NULL)) >= 10 &&
+        v <= 100)
+        bandpct = v;
+    if ((str = g_key_file_get_string(kf, "nutgraph", "theme", NULL)) != NULL) {
+        g_free(theme);              /* takes effect at the next start */
+        theme = strcmp(str, "light") == 0 || strcmp(str, "dark") == 0 ?
+            str : NULL;
+        if (theme == NULL)
+            g_free(str);
+    }
+    for (u = 0; u < nups; u++)
+        ups_hand_conf(kf, u);
+
+    specs = g_key_file_get_string_list(kf, "nutgraph", "ups", NULL, NULL);
+    ups_kept = specs != NULL && (int)g_strv_length(specs) != nups;
+    for (u = 0; !ups_kept && specs != NULL && u < nups; u++)
+        ups_kept = strcmp(specs[u], upss[u].spec) != 0;
+    g_strfreev(specs);
+    if (ups_kept)
+        warnx("%s: the UPS list changed; it takes effect at the next start",
+              conf_path);
+    gtk_widget_queue_draw(area);
+}
+
 static void
 save_conf(void)
 {
@@ -631,7 +739,12 @@ save_conf(void)
     guint i;
     int u;
 
-    kf = g_key_file_new();
+    /* Start from the file as it is, edited by hand or not */
+    if (conf_changed())
+        conf_reread();
+    if (conf_base == NULL)
+        conf_base = g_key_file_new();
+    kf = conf_base;
     g_key_file_set_integer(kf, "nutgraph", "interval",
                            g_atomic_int_get(&interval));
     g_key_file_set_integer(kf, "nutgraph", "keep", keep);
@@ -655,12 +768,20 @@ save_conf(void)
     specs = g_ptr_array_new();
     for (u = 0; u < nups; u++)
         g_ptr_array_add(specs, upss[u].spec);
-    g_key_file_set_string_list(kf, "nutgraph", "ups",
-                               (const char * const *)specs->pdata, specs->len);
+    if (!ups_kept)
+        g_key_file_set_string_list(kf, "nutgraph", "ups",
+                                   (const char * const *)specs->pdata,
+                                   specs->len);
     g_ptr_array_free(specs, TRUE);
 
     for (u = 0; u < nups; u++) {
+        static const char *const keys[] = { "open", "folded", "device",
+            "interval", "overhead", "idle", "pf", "location", "ticked",
+            "opened" };
+
         group = g_strdup_printf("ups %s", upss[u].spec);
+        for (i = 0; i < G_N_ELEMENTS(keys); i++)
+            g_key_file_remove_key(kf, group, keys[i], NULL);  /* set anew */
         g_key_file_set_boolean(kf, group, "open",
                                gtk_expander_get_expanded(GTK_EXPANDER(upss[u].exp)));
         if (upss[u].folded)
@@ -726,7 +847,7 @@ save_conf(void)
         warnx("%s: %s", conf_path, error->message);
         g_error_free(error);
     }
-    g_key_file_free(kf);
+    conf_mark();
 }
 
 static gboolean
@@ -890,10 +1011,12 @@ load_conf(gboolean iflag, gboolean kflag, gboolean wflag)
     conf_path = g_build_filename(g_get_user_config_dir(), "nutgraph",
                                  "nutgraph.conf", NULL);
     kf = g_key_file_new();
-    if (!g_key_file_load_from_file(kf, conf_path, G_KEY_FILE_NONE, NULL)) {
+    if (!g_key_file_load_from_file(kf, conf_path, G_KEY_FILE_KEEP_COMMENTS,
+        NULL)) {
         g_key_file_free(kf);
         return NULL;
     }
+    conf_mark();
     if (!iflag && (v = g_key_file_get_integer(kf, "nutgraph", "interval",
         NULL)) >= 0 && v <= 3600)
         interval = v;               /* 0 (or none saved): auto */
@@ -933,7 +1056,6 @@ load_ups_conf(GKeyFile *kf, int u)
 {
     char *group;
     int v;
-    double d;
 
     if (kf == NULL)
         return;
@@ -948,21 +1070,8 @@ load_ups_conf(GKeyFile *kf, int u)
     v = g_key_file_get_integer(kf, group, "interval", NULL);
     if (v >= 1 && v <= 3600)
         upss[u].learned = v;        /* learned in auto */
-    d = g_key_file_get_double(kf, group, "overhead", NULL);
-    if (d >= 1 && d <= 2)
-        upss[u].overhead = d;       /* its own, measured */
-    d = g_key_file_get_double(kf, group, "idle", NULL);
-    if (d > 0 && d <= 1000)
-        upss[u].idle = d;           /* its own draw, measured */
-    d = g_key_file_get_double(kf, group, "pf", NULL);
-    if (d > 0 && d <= 1)
-        upss[u].pf = d;             /* its small loads' power factor */
-    upss[u].location = g_key_file_get_string(kf, group, "location", NULL);
-    if (upss[u].location != NULL && *g_strstrip(upss[u].location) == '\0') {
-        g_free(upss[u].location);
-        upss[u].location = NULL;
-    }
     g_free(group);
+    ups_hand_conf(kf, u);
 }
 
 static void
@@ -4255,7 +4364,7 @@ main(int argc, char *argv[])
             y = g_key_file_get_integer(kf, "nutgraph", "y", NULL);
             placed = on_screen(x, y);
         }
-        g_key_file_free(kf);
+        conf_base = kf;             /* what saving starts from */
     }
 
     mainwin = win = gtk_window_new(GTK_WINDOW_TOPLEVEL);

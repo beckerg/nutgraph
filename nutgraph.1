@@ -274,6 +274,12 @@ without it, the UPS's device.location if its NUT host has one
 .Nm
 saves them a second after each change and when its window closes, and
 restores them at the next start.
+The file can be edited while
+.Nm
+runs: before saving, it takes over what was changed by hand (the cost,
+currency, overhead, bands, theme, and each UPS's overhead, idle, pf and
+location) and keeps comments and anything else in the file; a changed UPS
+list or theme takes effect at the next start.
 A UPS list or
 .Fl i ,
 .Fl k ,
