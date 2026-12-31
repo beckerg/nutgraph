@@ -312,6 +312,7 @@ static struct stat  conf_st;           /* and its file then */
 static gboolean     conf_st_ok;
 static gboolean     ups_kept;          /* the UPS list was edited by hand */
 static int          keep = 1;               /* -k: days of history kept */
+static int          keep_conf;              /* and the keep= to save */
 static gint64       history = 24 * 60 * 60; /* seconds of readings kept */
 static guint        save_pending;
 
@@ -741,9 +742,10 @@ ups_hand_conf(GKeyFile *kf, int u)
 }
 
 /* The config was edited by hand while nutgraph ran: take over what is only
- * ever set by hand (the cost, currency, overhead, bands, theme, arrows, and
- * each UPS's own), so saving doesn't undo it; keep a changed UPS list for the next
- * start; and keep the file's comments and anything nutgraph doesn't know.
+ * ever set by hand (the cost, currency, overhead, bands, theme, arrows, the
+ * days of history kept, and each UPS's own), so saving doesn't undo it;
+ * keep a changed UPS list for the next start; and keep the file's comments
+ * and anything nutgraph doesn't know.
  */
 static void
 conf_reread(void)
@@ -783,6 +785,9 @@ conf_reread(void)
         theme_arrows = strcmp(str, "theme") == 0;   /* the next start, too */
         g_free(str);
     }
+    if ((v = g_key_file_get_integer(kf, "nutgraph", "keep", NULL)) >= 1 &&
+        v <= KEEPMAX)
+        keep_conf = v;              /* the history kept: the next start */
     for (u = 0; u < nups; u++)
         ups_hand_conf(kf, u);
 
@@ -819,7 +824,8 @@ save_conf(void)
     kf = conf_base;
     g_key_file_set_integer(kf, "nutgraph", "interval",
                            g_atomic_int_get(&interval));
-    g_key_file_set_integer(kf, "nutgraph", "keep", keep);
+    g_key_file_set_integer(kf, "nutgraph", "keep",
+                           keep_conf > 0 ? keep_conf : keep);
     g_key_file_set_integer(kf, "nutgraph", "window", window);
     g_key_file_set_string(kf, "nutgraph", "style", styles[style]);
     g_key_file_set_string(kf, "nutgraph", "theme",
