@@ -153,6 +153,7 @@ struct ups {
     const struct tidle *tidle;      /* or its model's (ups-idle.csv) */
     double              pf;         /* its VA's power factor, or 0 */
     gboolean            nototal;    /* left out of the totals (total=false) */
+    gboolean            nocrit;     /* no alarms, dim red (critical=false) */
     char               *state;      /* ups.status of its last reading */
     double              load;       /* and its ups.load, battery.runtime */
     double              runtime;    /* (s) and battery.charge, or NAN */
@@ -706,8 +707,8 @@ conf_changed(void)
 }
 
 /* A UPS's settings that are only ever set by hand: its overhead, its own
- * draw, its small loads' power factor, whether it counts in the totals, its
- * location.  A key that isn't there is unset.
+ * draw, its small loads' power factor, whether it counts in the totals,
+ * whether it is critical, its location.  A key that isn't there is unset.
  */
 static void
 ups_hand_conf(GKeyFile *kf, int u)
@@ -725,6 +726,11 @@ ups_hand_conf(GKeyFile *kf, int u)
     /* total=false: counted already elsewhere (a machine on a metered PDU) */
     upss[u].nototal = g_key_file_has_key(kf, group, "total", NULL) &&
         !g_key_file_get_boolean(kf, group, "total", NULL);
+    /* critical=false: its not answering is no alarm (a lab machine whose
+     * outlets are off at night)
+     */
+    upss[u].nocrit = g_key_file_has_key(kf, group, "critical", NULL) &&
+        !g_key_file_get_boolean(kf, group, "critical", NULL);
     g_free(upss[u].location);
     upss[u].location = g_key_file_get_string(kf, group, "location", NULL);
     if (upss[u].location != NULL && *g_strstrip(upss[u].location) == '\0') {
@@ -844,8 +850,8 @@ save_conf(void)
 
     for (u = 0; u < nups; u++) {
         static const char *const keys[] = { "open", "folded", "device",
-            "interval", "overhead", "idle", "pf", "total", "location",
-            "ticked", "opened" };
+            "interval", "overhead", "idle", "pf", "total", "critical",
+            "location", "ticked", "opened" };
 
         group = g_strdup_printf("ups %s", upss[u].spec);
         for (i = 0; i < G_N_ELEMENTS(keys); i++)
@@ -872,6 +878,8 @@ save_conf(void)
         }
         if (upss[u].nototal)
             g_key_file_set_boolean(kf, group, "total", FALSE);
+        if (upss[u].nocrit)
+            g_key_file_set_boolean(kf, group, "critical", FALSE);
         if (upss[u].location != NULL)
             g_key_file_set_string(kf, group, "location", upss[u].location);
         if (upss[u].sections == NULL) {
@@ -2588,17 +2596,27 @@ store(gpointer data)
     if (r->err != NULL) {
         const double *red = pal->alert;
 
+        /* In red, or with critical=false its name as ever and the rest in
+         * dim red
+         */
         fmt_since(since, sizeof(since), u->down);
         head = head_markup(u);
-        name = g_strdup_printf("<span foreground=\"#%02x%02x%02x\">%s</span>",
-                               (int)(red[0] * 255), (int)(red[1] * 255),
-                               (int)(red[2] * 255), head);
-        g_free(head);
-        text = g_markup_printf_escaped("<span foreground=\"#%02x%02x%02x\">"
+        if (u->nocrit)
+            name = head;
+        else {
+            name = g_strdup_printf("<span foreground=\"#%02x%02x%02x\">%s"
+                                   "</span>", (int)(red[0] * 255),
+                                   (int)(red[1] * 255), (int)(red[2] * 255),
+                                   head);
+            g_free(head);
+        }
+        text = g_markup_printf_escaped("<span foreground=\"#%02x%02x%02x\"%s>"
                                        "<small>not answering since %s"
                                        "</small></span>",
                                        (int)(red[0] * 255), (int)(red[1] * 255),
-                                       (int)(red[2] * 255), since);
+                                       (int)(red[2] * 255),
+                                       u->nocrit ? " alpha=\"70%\"" : "",
+                                       since);
     } else {
         char rate[32] = "";
 
@@ -3371,8 +3389,9 @@ status_layout(cairo_t *cr, const struct frame *f)
                           sizeof(p[0]), &crit, &note))
             continue;
         /* In its own weight: the columns widen for a critical one in bold,
-         * and stay tight otherwise
+         * and stay tight otherwise (critical=false: never bold)
          */
+        crit = crit && !upss[u].nocrit;
         anycrit = anycrit || crit;
         cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
                                crit ? CAIRO_FONT_WEIGHT_BOLD :
@@ -4180,7 +4199,7 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
         cairo_select_font_face(cr, "DejaVu Sans",
                                CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
         cairo_move_to(cr, f.left, py + 16);
-        if (upss[u].down != 0)
+        if (upss[u].down != 0 && !upss[u].nocrit)
             rgb(cr, pal->alert);
         else
             rgb(cr, pal->text);
@@ -4209,7 +4228,8 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
 
         /* A UPS that doesn't answer: "not answering since ..." centered over
          * its graph, or after the model if that leaves no room, in bold red
-         * that turns light for one second in every five.
+         * that turns light for one second in every five; with critical=false
+         * in dim red, steady.
          */
         if (upss[u].down != 0) {
             char since[32], msg[64];
@@ -4219,13 +4239,17 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             fmt_since(since, sizeof(since), upss[u].down);
             snprintf(msg, sizeof(msg), "not answering since %s", since);
             cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                                   upss[u].nocrit ? CAIRO_FONT_WEIGHT_NORMAL :
                                    CAIRO_FONT_WEIGHT_BOLD);
             cairo_set_font_size(cr, 12.5);
             cairo_text_extents(cr, msg, &te);
             mx = (f.left + f.right - te.x_advance) / 2;
             if (mx < endx + 24)
                 mx = endx + 24;
-            alpha = (gint64)f.now % 5 == 1 ? 0.35 : 1.0;
+            if (upss[u].nocrit)
+                alpha = 0.7;
+            else
+                alpha = (gint64)f.now % 5 == 1 ? 0.35 : 1.0;
             cairo_set_source_rgba(cr, pal->alert[0], pal->alert[1], pal->alert[2],
                                   alpha);
             cairo_move_to(cr, mx, py + 16);
@@ -4252,7 +4276,10 @@ draw(GtkWidget *w, cairo_t *cr, gpointer data)
             if (upss[u].down == 0 &&
                 status_parts(&upss[u], st, vt, ld, rt, bt, sizeof(st), &crit,
                              &note)) {
-                if (crit) {
+                if (crit && upss[u].nocrit) {   /* critical=false: dim red */
+                    cairo_set_source_rgba(cr, pal->alert[0], pal->alert[1],
+                                          pal->alert[2], 0.7);
+                } else if (crit) {
                     cairo_select_font_face(cr, "DejaVu Sans",
                                            CAIRO_FONT_SLANT_NORMAL,
                                            CAIRO_FONT_WEIGHT_BOLD);
@@ -4509,7 +4536,8 @@ tick_plan(void)
         g_source_remove(tick_id);
     next = (gint64)((floor(now / col) + 1) * col);
     for (u = 0; u < nups; u++)
-        blink = blink || upss[u].down != 0 || status_crit(&upss[u]);
+        blink = blink || (!upss[u].nocrit &&
+                           (upss[u].down != 0 || status_crit(&upss[u])));
     if (blink) {
         for (s = now / G_USEC_PER_SEC + 1; s % 5 != 1 && s % 5 != 2; s++)
             ;

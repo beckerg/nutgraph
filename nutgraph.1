@@ -303,6 +303,13 @@ a metered PDU that is in the list as well.
 Its own graph, title line and 30 days stay; the sidebar says
 .Dq not in total
 after its name.
+.Li critical=false
+in a UPS's section makes it no alarm: when it stops answering, its name
+stays as it is and
+.Dq not answering since
+shows in dim red, without blinking, and a critical status of its shows
+the same way; for a device whose power is switched off on purpose, a lab
+machine at night.
 .Nm
 saves them a second after each change and when its window closes, and
 restores them at the next start.
@@ -310,7 +317,7 @@ The file can be edited while
 .Nm
 runs: before saving, it takes over what was changed by hand (the cost,
 currency, overhead, bands, theme, arrows, and each UPS's overhead, idle, pf,
-total and location) and keeps comments and anything else in the file; a
+total, critical and location) and keeps comments and anything else in the file; a
 changed UPS list, theme or arrows takes effect at the next start.
 A UPS list or
 .Fl i ,
