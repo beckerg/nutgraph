@@ -3484,12 +3484,23 @@ status_crit(const struct ups *u)
  */
 struct pline {
     gboolean    ok;
+    gboolean    rtt;            /* round trips, in the rtt columns */
     int         n;              /* columns: 2, or 4 with cost */
     char        col[4][48];
 };
 
 static struct pline plines[MAXUPS + 1];     /* each UPS's, then the total */
 static double       colw[4], colsep;        /* the columns' widths, " · " */
+static double       rttw[4];                /* and the round-trip lines' */
+
+/* The column widths a line lines up with: power lines with each other,
+ * round-trip lines with each other
+ */
+static const double *
+pl_widths(const struct pline *pl)
+{
+    return pl->rtt ? rttw : colw;
+}
 
 /* A span of minutes as the Range field shows it: "30min", "1h", "2d".
  */
@@ -3516,6 +3527,7 @@ power_cols(struct pline *pl, double avg, double err, gboolean est,
     double kwh = avg * 24 / 1000;
 
     pl->ok = TRUE;
+    pl->rtt = FALSE;
     /* Between the label and the value: = when measured, the roughly sign
      * when an estimate, as for the 30 days
      */
@@ -3535,6 +3547,83 @@ power_cols(struct pline *pl, double avg, double err, gboolean est,
                  kwh * cost * 30.4);
         pl->n = 4;
     }
+}
+
+/* A round trip in ms as the title line shows it: finer when it is small, so
+ * gw's 0.11 ms doesn't read as 0.1.
+ */
+static void
+fmt_ms(char *buf, size_t len, double ms)
+{
+    snprintf(buf, len, ms < 1 ? "%.2f ms" : ms < 100 ? "%.1f ms" : "%.0f ms",
+             ms);
+}
+
+/* A device that reports round trips instead of power (nutbridge's ping and
+ * dns types): over the time window, the average of its *.rtt.avg, the most
+ * of its *.rtt.max, and the average of its *.loss (NAN without one).  FALSE
+ * if it has no *.rtt.avg readings in the window.
+ */
+static gboolean
+round_trips(int ups, const struct frame *f, double *avg, double *max,
+            double *loss)
+{
+    struct series *s;
+    double sum[3] = { 0, 0, 0 }, v;
+    int n[3] = { 0, 0, 0 }, k;
+    guint i, j;
+
+    *max = NAN;
+    for (i = 0; i < series->len; i++) {
+        s = g_ptr_array_index(series, i);
+        if (s->ups != ups)
+            continue;
+        if (g_str_has_suffix(s->var, ".rtt.avg"))
+            k = 0;
+        else if (g_str_has_suffix(s->var, ".rtt.max"))
+            k = 1;
+        else if (g_str_has_suffix(s->var, ".loss"))
+            k = 2;
+        else
+            continue;
+        for (j = first_at(s, (gint64)floor(f->t0)); j < s->t->len; j++) {
+            v = g_array_index(s->v, double, j);
+            if (isnan(v))
+                continue;
+            if (k == 1)
+                *max = isnan(*max) ? v : fmax(*max, v);
+            sum[k] += v;
+            n[k]++;
+        }
+    }
+    if (n[0] == 0)
+        return FALSE;
+    *avg = sum[0] / n[0];
+    if (n[1] == 0)
+        *max = NAN;
+    *loss = n[2] > 0 ? sum[2] / n[2] : NAN;
+    return TRUE;
+}
+
+/* A round-trip line's columns, where a UPS has its power: the average round
+ * trip over the window, the slowest, and the loss.
+ */
+static void
+rtt_cols(struct pline *pl, double avg, double max, double loss)
+{
+    char ms[24];
+
+    pl->ok = TRUE;
+    pl->rtt = TRUE;
+    fmt_ms(ms, sizeof(ms), avg);
+    snprintf(pl->col[0], sizeof(pl->col[0]), "avg %s", ms);
+    pl->n = 1;
+    if (!isnan(max)) {
+        fmt_ms(ms, sizeof(ms), max);
+        snprintf(pl->col[pl->n++], sizeof(pl->col[0]), "max %s", ms);
+    }
+    if (!isnan(loss))
+        snprintf(pl->col[pl->n++], sizeof(pl->col[0]), "loss %.1f%%", loss);
 }
 
 /* The totals line's window half as a table, for its tooltip: each UPS in
@@ -3601,6 +3690,7 @@ power_layout(cairo_t *cr, const struct frame *f)
     int u, i, n = 0;
 
     memset(colw, 0, sizeof(colw));
+    memset(rttw, 0, sizeof(rttw));
     plines[MAXUPS].ok = FALSE;
     cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
                            CAIRO_FONT_WEIGHT_NORMAL);
@@ -3608,9 +3698,22 @@ power_layout(cairo_t *cr, const struct frame *f)
     cairo_text_extents(cr, "  \302\267  ", &te);
     colsep = te.x_advance;
     for (u = 0; u < nups; u++) {
+        double max, loss;
+
         plines[u].ok = pw_ok[u] = FALSE;
-        if (!power(u, f, &avg, &err, &est))
+        if (!power(u, f, &avg, &err, &est)) {
+            /* No power, but round trips: those in its place, not in the
+             * totals
+             */
+            if (round_trips(u, f, &avg, &max, &loss)) {
+                rtt_cols(&plines[u], avg, max, loss);
+                for (i = 0; i < plines[u].n; i++) {
+                    cairo_text_extents(cr, plines[u].col[i], &te);
+                    rttw[i] = fmax(rttw[i], te.x_advance);
+                }
+            }
             continue;
+        }
         pw_ok[u] = TRUE;
         pw_avg[u] = avg;
         pw_est[u] = est;
@@ -3688,6 +3791,7 @@ draw_pline(cairo_t *cr, const struct frame *f, const struct pline *pl,
            double y, double endx)
 {
     cairo_text_extents_t te;
+    const double *w = pl_widths(pl);
     double x, x0;
     int i;
 
@@ -3695,7 +3799,7 @@ draw_pline(cairo_t *cr, const struct frame *f, const struct pline *pl,
         return -1;
     x = f->right - colsep * (pl->n - 1);
     for (i = 0; i < pl->n; i++)
-        x -= colw[i];
+        x -= w[i];
     if (x < endx + 24)
         return -1;                  /* no room: leave it out */
     x0 = x;
@@ -3706,9 +3810,9 @@ draw_pline(cairo_t *cr, const struct frame *f, const struct pline *pl,
             x += colsep;
         }
         cairo_text_extents(cr, pl->col[i], &te);
-        cairo_move_to(cr, x + colw[i] - te.x_advance, y);
+        cairo_move_to(cr, x + w[i] - te.x_advance, y);
         cairo_show_text(cr, pl->col[i]);
-        x += colw[i];
+        x += w[i];
     }
     return x0;
 }
@@ -3807,7 +3911,7 @@ status_layout(cairo_t *cr, const struct frame *f)
         if (plines[u].ok) {
             costx -= colsep * (plines[u].n - 1);
             for (i = 0; i < plines[u].n; i++)
-                costx -= colw[i];
+                costx -= pl_widths(&plines[u])[i];
         }
         lo = any ? fmax(lo, endx[u] + 24) : endx[u] + 24;
         hi = any ? fmin(hi, costx - 24) : costx - 24;
