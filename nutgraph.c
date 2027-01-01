@@ -2799,13 +2799,14 @@ store(gpointer data)
                                    head);
             g_free(head);
         }
-        text = g_markup_printf_escaped("<span foreground=\"#%02x%02x%02x\"%s>"
+        /* The alpha as a number: a %s argument would be escaped */
+        text = g_markup_printf_escaped("<span foreground=\"#%02x%02x%02x\""
+                                       " alpha=\"%d%%\">"
                                        "<small>not answering since %s"
                                        "</small></span>",
                                        (int)(red[0] * 255), (int)(red[1] * 255),
                                        (int)(red[2] * 255),
-                                       u->nocrit ? " alpha=\"70%\"" : "",
-                                       since);
+                                       u->nocrit ? 70 : 100, since);
     } else {
         char rate[32] = "";
 
