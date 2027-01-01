@@ -34,9 +34,15 @@ machine or on another host.
 Each UPS gets a graph of its own, with one panel per unit.
 Watts and volt-amperes share a panel.
 Then come percent, volts, amperes, hertz, temperatures
-.Pq converted to degrees Fahrenheit
-and times
-.Pq converted to minutes .
+.Pq converted to degrees Fahrenheit ,
+times
+.Pq converted to minutes ,
+and round-trip times in milliseconds, as the ping type of nutbridge reports
+them.
+The range of the milliseconds panel holds 98% of the readings, so a spike
+or two, such as a host still busy booting, doesn't squash the rest.
+A reading above the range is pinned to the top, with a small triangle over
+it, and the legend under the pointer shows its real value.
 Anything else goes in a last panel.
 A variable has the same color in every UPS's graph.
 .Pp
@@ -48,7 +54,7 @@ The time axis shows the start of the time window at its left end and now at
 its right, with round times in between.
 It sits right under the last graph shown, or at the bottom of the window
 with
-.Li axis=bottom
+.Li time_axis=bottom
 in the settings.
 .Pp
 The Style choice in the sidebar draws the readings in one of four ways.
@@ -138,7 +144,7 @@ Back within the minute, what was learned stays.
 The readings are kept for a day, or as many days as
 .Fl k
 or
-.Li keep
+.Li history_days
 says.
 They are kept in memory and in a history file per UPS and day, which
 .Nm
@@ -187,13 +193,13 @@ the wall.
 Otherwise it comes from ups.realpower, the UPS's output, times
 .Li overhead
 for the UPS's own losses, plus
-.Li idle
+.Li idle_watts
 for what the UPS itself draws.
 .Pp
 A UPS that says 0 W but some VA (ups.power) has a load too small for its
 watt meter.
 Then, as for a UPS that reports only VA, its VA times
-.Li pf
+.Li power_factor
 counts instead.
 A UPS without either counts its load times ups.realpower.nominal.
 Both are estimates.
@@ -207,7 +213,7 @@ also graphs the power at the wall as a variable of its own, wall.realpower,
 in the section wall.
 .Pp
 With
-.Li cost ,
+.Li kwh_price ,
 the price of a kWh, the title line also shows what the power comes to per
 day and per month, after
 .Li currency .
@@ -332,22 +338,25 @@ Only you write this file.
 .Nm
 reads it at the start, and notices a change while it runs.
 Most changes take effect at once.
-A new UPS list, theme, arrows or keep takes effect at the next start.
+A new UPS list, theme, arrows or history_days takes effect at the next
+start.
 A UPS list or
 .Fl k
 on the command line overrides the settings.
+The older names of the settings still work: keep, cost, bands, axis, idle,
+pf, total=false and critical=false.
 .Pp
 The
 .Li [nutgraph]
 section has:
-.Bl -tag -width "overhead"
+.Bl -tag -width "history_days"
 .It Li ups
 The UPSes, separated by semicolons.
 Without it, those from the last run, or every UPS on localhost.
-.It Li keep
+.It Li history_days
 The days of history kept, 1 to 7
 .Pq default 1 .
-.It Li cost
+.It Li kwh_price
 The price of a kWh, for the costs shown.
 .It Li currency
 What goes before a cost
@@ -358,12 +367,12 @@ to 2
 .Pq default 1 .
 A power meter at the UPS's plug, compared with ups.realpower, gives it.
 Measure
-.Li idle
+.Li idle_watts
 first.
 Then
 .Li overhead
 is what is left over, divided by ups.realpower.
-.It Li bands
+.It Li band_height
 How much of a graph's height its outage bands fill, centered, in percent
 .Pq 10 to 100, default 85 .
 .It Li theme
@@ -381,7 +390,7 @@ or
 .Cm dark
 sets them, and asks GTK for the theme's light or dark variant for the
 rest of the window.
-.It Li axis
+.It Li time_axis
 .Cm graphs
 .Pq the default
 puts the time axis right under the last graph shown, with any folded UPSes
@@ -401,14 +410,14 @@ and every few seconds checks all its icon directories for changes.
 A UPS's own section, such as
 .Li [ups eaton5s] ,
 has:
-.Bl -tag -width "overhead"
+.Bl -tag -width "history_days"
 .It Li location
 Where the UPS is, shown after its name in the sidebar.
 Without it, the UPS's device.location, if its NUT host has one
 .Pq Li override.device.location No in Xr ups.conf 5 .
 .It Li overhead
 The UPS's own overhead, in place of the global one.
-.It Li idle
+.It Li idle_watts
 What the UPS itself draws, in W, whatever the load.
 Measure it with a power meter at the UPS's plug, with nothing plugged into
 the UPS, on mains and done charging.
@@ -419,18 +428,20 @@ takes the value for the UPS's model
 from
 .Pa ups-idle.csv ,
 if the model is there.
-.It Li pf
+.It Li power_factor
 The power factor for the UPS's VA, where its watt meter reads 0
 .Pq default 0.5, as for small power supplies .
-.It Li total=false
-Leaves the UPS out of the totals in the bold line above the graphs, both
+.It Li counted_in
+The device that counts the UPS's power already, such as
+.Li counted_in=pdu1 .
+It leaves the UPS out of the totals in the bold line above the graphs, both
 the window's and the 30 days'.
-This is for a load counted already in another, such as a machine whose BMC
-reports its power while it hangs on a metered PDU that is in the list too.
+This is for a machine whose BMC reports its power while it hangs on a
+metered PDU that is in the list too.
 The UPS's own graph, title line and 30 days stay, and the sidebar says
-.Dq not in total
+.Dq counted in pdu1
 after its name.
-.It Li critical=false
+.It Li alarm=false
 Makes the UPS raise no alarm, for a device whose power is switched off on
 purpose, such as a lab machine at night.
 When it stops answering, its name stays as it is, and
@@ -500,7 +511,7 @@ for input.realpower,
 for ups.realpower,
 .Li v
 for its VA times
-.Li pf ,
+.Li power_factor ,
 or
 .Li l
 for its load times its nominal power.
@@ -508,7 +519,7 @@ for its load times its nominal power.
 writes it every ten minutes and when it ends.
 .It Pa /usr/local/share/nutgraph/ups-idle.csv
 What UPS models draw themselves at the wall, for UPSes without an
-.Li idle
+.Li idle_watts
 of their own.
 Each line has the model as NUT reports it, the W, and the source.
 It has only verified values: the 0% load power of an ENERGY STAR listing

@@ -36,13 +36,14 @@
  * and an outage keeps the time it began.  Files older than the history go.
  *
  * Each UPS gets a graph of its own, with one panel per unit: W and VA share a
- * panel, then %, V, A, Hz, temperature (converted to F) and times (converted
- * to minutes); anything else goes in a last panel.  A variable has the same
- * color in every UPS's graph.  The legend has one line per variable, with the
- * latest value or the one under the pointer.  The sidebar lists each UPS (a
- * section of its own, opened with a click) and its variables in sections by
- * category (battery, input, ups...), each opened with a click; sections
- * holding a variable ticked at start open by themselves.
+ * panel, then %, V, A, Hz, temperature (converted to F), times (converted
+ * to minutes) and round-trip times in ms; anything else goes in a last
+ * panel.  A variable has the same color in every UPS's graph.  The legend
+ * has one line per variable, with the latest value or the one under the
+ * pointer.  The sidebar lists each UPS (a section of its own, opened with a
+ * click) and its variables in sections by category (battery, input, ups...),
+ * each opened with a click; sections holding a variable ticked at start open
+ * by themselves.
  *
  * A UPS that doesn't answer (its host or upsd down, or upsd's driver lost it)
  * turns red with the time it went down (and the date, from the next day on),
@@ -98,6 +99,8 @@
 #define MAXUPS          16
 #define GRID_PX         30              /* least pixels between grid lines */
 #define GRID_MIN        4               /* least grid lines in a panel */
+#define CLIP_PCT        98              /* ms panel: percent of readings in range */
+#define CLIP_MIN        10              /* ms panel: least readings to clip any */
 #define GRAPH_GAP       12              /* pixels between one UPS's graph and the next */
 #define HATCH           6               /* pixels between the lines of a hatched band */
 #define DOT_GAP         6               /* pixels between readings that get dots on lines */
@@ -120,7 +123,8 @@
 #endif
 
 enum group {
-    G_POWER, G_PERCENT, G_VOLT, G_AMP, G_HZ, G_TEMP, G_TIME, G_OTHER, NGROUPS
+    G_POWER, G_PERCENT, G_VOLT, G_AMP, G_HZ, G_TEMP, G_TIME, G_MS, G_OTHER,
+    NGROUPS
 };
 
 struct ups {
@@ -158,8 +162,9 @@ struct ups {
     double              idle;       /* its own draw at the wall (W), or 0 */
     const struct tidle *tidle;      /* or its model's (ups-idle.csv) */
     double              pf;         /* its VA's power factor, or 0 */
-    gboolean            nototal;    /* left out of the totals (total=false) */
-    gboolean            nocrit;     /* no alarms, dim red (critical=false) */
+    gboolean            nototal;    /* left out of the totals (counted_in=) */
+    char               *counted_in; /* the device it is counted in, or NULL */
+    gboolean            nocrit;     /* no alarms, dim red (alarm=false) */
     char               *state;      /* ups.status of its last reading */
     double              load;       /* and its ups.load, battery.runtime */
     double              runtime;    /* (s) and battery.charge, or NAN */
@@ -510,7 +515,8 @@ classify(struct series *s)
     } else if (strstr(v, "power") != NULL) {
         s->group = G_POWER;
         s->suffix = "VA";
-    } else if (strstr(v, "load") != NULL || strstr(v, "charge") != NULL) {
+    } else if (strstr(v, "load") != NULL || strstr(v, "charge") != NULL ||
+        strstr(v, "loss") != NULL) {
         s->group = G_PERCENT;
         s->suffix = "%";
     } else if (strstr(v, "voltage") != NULL) {
@@ -531,6 +537,9 @@ classify(struct series *s)
         s->group = G_TIME;
         s->suffix = "min";
         s->conv = 2;
+    } else if (strstr(v, "rtt") != NULL) {
+        s->group = G_MS;
+        s->suffix = "ms";
     } else
         s->group = G_OTHER;
 }
@@ -774,13 +783,26 @@ want(int ups, const char *var)
  * rewritten a second after a change and at the end.
  */
 
+/* The name a setting has in kf: its name, or the older name it had where
+ * only that is there (keep, cost, bands, axis, idle, pf, critical).
+ */
+static const char *
+conf_key(GKeyFile *kf, const char *group, const char *name, const char *old)
+{
+    if (!g_key_file_has_key(kf, group, name, NULL) &&
+        g_key_file_has_key(kf, group, old, NULL))
+        return old;
+    return name;
+}
+
 /* A UPS's settings: its overhead, its own draw, its small loads' power
- * factor, whether it counts in the totals, whether it is critical, its
+ * factor, whether it counts in the totals, whether it raises an alarm, its
  * location.  A key that isn't there (or no settings at all) is unset.
  */
 static void
 ups_hand_conf(GKeyFile *kf, int u)
 {
+    const char *key;
     char *group;
     double d;
 
@@ -788,23 +810,37 @@ ups_hand_conf(GKeyFile *kf, int u)
     upss[u].nototal = upss[u].nocrit = FALSE;
     g_free(upss[u].location);
     upss[u].location = NULL;
+    g_free(upss[u].counted_in);
+    upss[u].counted_in = NULL;
     if (kf == NULL)
         return;
     group = g_strdup_printf("ups %s", upss[u].spec);
     d = g_key_file_get_double(kf, group, "overhead", NULL);
     upss[u].overhead = d >= 1 && d <= 2 ? d : 0;    /* its own, measured */
-    d = g_key_file_get_double(kf, group, "idle", NULL);
+    d = g_key_file_get_double(kf, group,
+                              conf_key(kf, group, "idle_watts", "idle"), NULL);
     upss[u].idle = d > 0 && d <= 1000 ? d : 0;      /* its own draw */
-    d = g_key_file_get_double(kf, group, "pf", NULL);
+    d = g_key_file_get_double(kf, group,
+                              conf_key(kf, group, "power_factor", "pf"), NULL);
     upss[u].pf = d > 0 && d <= 1 ? d : 0;           /* its small loads' */
-    /* total=false: counted already elsewhere (a machine on a metered PDU) */
-    upss[u].nototal = g_key_file_has_key(kf, group, "total", NULL) &&
-        !g_key_file_get_boolean(kf, group, "total", NULL);
-    /* critical=false: its not answering is no alarm (a lab machine whose
+    /* counted_in=pdu1: counted already in another device (a machine on a
+     * metered PDU), so not in the totals.  total=false, as it was, too.
+     */
+    upss[u].counted_in = g_key_file_get_string(kf, group, "counted_in", NULL);
+    if (upss[u].counted_in != NULL &&
+        *g_strstrip(upss[u].counted_in) == '\0') {
+        g_free(upss[u].counted_in);
+        upss[u].counted_in = NULL;
+    }
+    upss[u].nototal = upss[u].counted_in != NULL ||
+        (g_key_file_has_key(kf, group, "total", NULL) &&
+        !g_key_file_get_boolean(kf, group, "total", NULL));
+    /* alarm=false: its not answering is no alarm (a lab machine whose
      * outlets are off at night)
      */
-    upss[u].nocrit = g_key_file_has_key(kf, group, "critical", NULL) &&
-        !g_key_file_get_boolean(kf, group, "critical", NULL);
+    key = conf_key(kf, group, "alarm", "critical");
+    upss[u].nocrit = g_key_file_has_key(kf, group, key, NULL) &&
+        !g_key_file_get_boolean(kf, group, key, NULL);
     upss[u].location = g_key_file_get_string(kf, group, "location", NULL);
     if (upss[u].location != NULL && *g_strstrip(upss[u].location) == '\0') {
         g_free(upss[u].location);
@@ -831,19 +867,23 @@ conf_apply(GKeyFile *kf)
     g_free(currency);
     currency = NULL;
     if (kf != NULL) {
-        /* axis=bottom: at the bottom of the window, not under the graphs */
-        if ((str = g_key_file_get_string(kf, "nutgraph", "axis",
-            NULL)) != NULL) {
+        /* time_axis=bottom: at the bottom of the window, not under the
+         * graphs
+         */
+        if ((str = g_key_file_get_string(kf, "nutgraph",
+            conf_key(kf, "nutgraph", "time_axis", "axis"), NULL)) != NULL) {
             axis_graphs = strcmp(str, "bottom") != 0;
             g_free(str);
         }
-        if ((d = g_key_file_get_double(kf, "nutgraph", "cost", NULL)) > 0)
+        if ((d = g_key_file_get_double(kf, "nutgraph",
+            conf_key(kf, "nutgraph", "kwh_price", "cost"), NULL)) > 0)
             cost = d;
         if ((d = g_key_file_get_double(kf, "nutgraph", "overhead",
             NULL)) >= 1 && d <= 2)
             overhead = d;
-        if ((v = g_key_file_get_integer(kf, "nutgraph", "bands",
-            NULL)) >= 10 && v <= 100)
+        if ((v = g_key_file_get_integer(kf, "nutgraph",
+            conf_key(kf, "nutgraph", "band_height", "bands"), NULL)) >= 10 &&
+            v <= 100)
             bandpct = v;
         currency = g_key_file_get_string(kf, "nutgraph", "currency", NULL);
     }
@@ -851,9 +891,9 @@ conf_apply(GKeyFile *kf)
         ups_hand_conf(kf, u);
 }
 
-/* Read the settings.  -k beats keep=; theme=, arrows= and keep= count from
- * the start.  The UPS list in them is for main() to look at.  NULL if there
- * are none.
+/* Read the settings.  -k beats history_days=; theme=, arrows= and
+ * history_days= count from the start.  The UPS list in them is for main() to
+ * look at.  NULL if there are none.
  */
 static GKeyFile *
 conf_load(gboolean kflag)
@@ -871,8 +911,9 @@ conf_load(gboolean kflag)
         conf_apply(NULL);
         return NULL;
     }
-    if (!kflag && (v = g_key_file_get_integer(kf, "nutgraph", "keep",
-        NULL)) >= 1 && v <= KEEPMAX)
+    if (!kflag && (v = g_key_file_get_integer(kf, "nutgraph",
+        conf_key(kf, "nutgraph", "history_days", "keep"), NULL)) >= 1 &&
+        v <= KEEPMAX)
         keep = v;
     if ((str = g_key_file_get_string(kf, "nutgraph", "theme", NULL)) != NULL) {
         if (strcmp(str, "light") == 0 || strcmp(str, "dark") == 0)
@@ -889,7 +930,8 @@ conf_load(gboolean kflag)
 }
 
 /* The settings changed while nutgraph runs: take over what takes effect at
- * once; a new UPS list, theme, arrows or keep counts from the next start.
+ * once; a new UPS list, theme, arrows or history_days counts from the next
+ * start.
  */
 static gboolean
 conf_reload(gpointer data)
@@ -1226,7 +1268,13 @@ head_markup(const struct ups *u)
         head = g_markup_printf_escaped("<b>%s</b> (%s)", u->label, loc);
     if (!u->nototal)
         return head;
-    all = g_strconcat(head, " <small>not in total</small>", NULL);
+    if (u->counted_in != NULL) {
+        char *in = g_markup_escape_text(u->counted_in, -1);
+
+        all = g_strconcat(head, " <small>counted in ", in, "</small>", NULL);
+        g_free(in);
+    } else
+        all = g_strconcat(head, " <small>not in total</small>", NULL);
     g_free(head);
     return all;
 }
@@ -1513,16 +1561,26 @@ fmt_since(char *buf, size_t len, gint64 since)
         strftime(buf, len, "%b %e %T", &tm);
 }
 
+/* Tick a variable, and open its section to show it */
+static void
+tick_var(struct series *s)
+{
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(s->check), TRUE);
+    gtk_expander_set_expanded(GTK_EXPANDER(gtk_widget_get_parent(
+                              gtk_widget_get_parent(s->check))), TRUE);
+}
+
 /* The default ticks (ups.realpower, ups.power) find nothing on a UPS that
  * doesn't report power, as many smaller ones don't: tick ups.load instead,
- * which nearly all report.  Once per UPS, as soon as its variables are known,
+ * which nearly all report, or for a host that nutbridge pings, its average
+ * and slowest round trip.  Once per UPS, as soon as its variables are known,
  * and only with the defaults (no -o, no saved ticks for it).
  */
 static void
 default_ticks(int ups)
 {
     struct ups *u = &upss[ups];
-    struct series *s, *load = NULL;
+    struct series *s, *load = NULL, *avg = NULL, *max = NULL;
     guint i;
 
     if (u->fallback || u->sections == NULL)
@@ -1539,12 +1597,19 @@ default_ticks(int ups)
             return;                 /* something is ticked already */
         if (strcmp(s->var, "ups.load") == 0)
             load = s;
+        else if (strcmp(s->var, "ping.rtt.avg") == 0)
+            avg = s;
+        else if (strcmp(s->var, "ping.rtt.max") == 0)
+            max = s;
     }
 
-    if (load != NULL) {
-        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(load->check), TRUE);
-        gtk_expander_set_expanded(GTK_EXPANDER(gtk_widget_get_parent(
-                                  gtk_widget_get_parent(load->check))), TRUE);
+    if (load != NULL)
+        tick_var(load);
+    else {
+        if (avg != NULL)
+            tick_var(avg);
+        if (max != NULL)
+            tick_var(max);
     }
 }
 
@@ -1678,9 +1743,9 @@ idle_of_ident(const char *ident)
     return ti;
 }
 
-/* The power factor to take a UPS's VA at when its watt meter says 0: pf= in
- * its config section, or else PF_GUESS (small loads are mostly power
- * supplies without power factor correction).
+/* The power factor to take a UPS's VA at when its watt meter says 0:
+ * power_factor= in its config section, or else PF_GUESS (small loads are
+ * mostly power supplies without power factor correction).
  */
 static double
 pf_of(const struct ups *u)
@@ -1757,8 +1822,8 @@ derive_wall(int ups, gint64 t)
     append(find_series(ups, "wall.realpower"), t, w);
 }
 
-/* What a UPS itself draws at the wall: idle= in its config section, or else
- * its model's verified value, or else nothing.
+/* What a UPS itself draws at the wall: idle_watts= in its config section, or
+ * else its model's verified value, or else nothing.
  */
 static double
 idle_w(const struct ups *u)
@@ -2088,7 +2153,7 @@ table_markup(const char *title, const char *const *head, struct trow *rows,
     return g_string_free(out, FALSE);
 }
 
-/* How many UPSes count in the totals: all but those with total=false.
+/* How many UPSes count in the totals: all but those with counted_in=.
  */
 static int
 in_total(void)
@@ -2103,7 +2168,7 @@ in_total(void)
 
 /* All the UPSes' last 30 days added up, as energy_fmt's text in buf, and how
  * many of the UPSes in the total have some (*n) of how many are in it
- * (*nin), and the same as a table in tip.  Those with total=false are left
+ * (*nin), and the same as a table in tip.  Those with counted_in= are left
  * out.  FALSE if fewer than two have some.
  */
 static gboolean
@@ -2785,7 +2850,7 @@ store(gpointer data)
     if (r->err != NULL) {
         const double *red = pal->alert;
 
-        /* In red, or with critical=false its name as ever and the rest in
+        /* In red, or with alarm=false its name as ever and the rest in
          * dim red
          */
         fmt_since(since, sizeof(since), u->down);
@@ -3325,7 +3390,7 @@ span_text(char *buf, size_t len, int mins)
 }
 
 /* A power line's columns: the average with its error, kWh a day, and with
- * cost= its cost a day and a month.  span, if not NULL, names the window
+ * kwh_price= its cost a day and a month.  span, if not NULL, names the window
  * the average is over ("avg 1h = ..."), for the total's line.
  */
 static void
@@ -3358,7 +3423,7 @@ power_cols(struct pline *pl, double avg, double err, gboolean est,
 }
 
 /* The totals line's window half as a table, for its tooltip: each UPS in
- * the total with its average power, kWh a day and with cost= what that
+ * the total with its average power, kWh a day and with kwh_price= what that
  * costs a day and a month, then the total.
  */
 static void
@@ -3584,7 +3649,7 @@ status_layout(cairo_t *cr, const struct frame *f)
                           sizeof(p[0]), &crit, &note))
             continue;
         /* In its own weight: the columns widen for a critical one in bold,
-         * and stay tight otherwise (critical=false: never bold)
+         * and stay tight otherwise (alarm=false: never bold)
          */
         crit = crit && !upss[u].nocrit;
         anycrit = anycrit || crit;
@@ -3844,13 +3909,70 @@ draw_span_info(cairo_t *cr, const struct frame *f, int ups, double top,
     cairo_show_text(cr, msg);
 }
 
-/* A pixel column of a series: the readings in it, or a gap (cnt 0).
+/* A pixel column of a series: the readings in it, or a gap (cnt 0), and
+ * whether one of them is above the panel's range (pinned to its top).
  */
 struct column {
     double  x;
     double  yfirst, ylast, ymin, ymax;
     int     cnt;
+    gboolean spike;
 };
+
+/* The k-th smallest of a[0..n-1] (from 0), reordering a: Hoare's selection,
+ * linear on the average, where sorting a week of readings would not be.
+ */
+static double
+kth_smallest(double *a, int n, int k)
+{
+    double pivot, tmp;
+    int lo = 0, hi = n - 1, i, j;
+
+    while (lo < hi) {
+        pivot = a[(lo + hi) / 2];
+        i = lo;
+        j = hi;
+        while (i <= j) {
+            while (a[i] < pivot)
+                i++;
+            while (a[j] > pivot)
+                j--;
+            if (i <= j) {
+                tmp = a[i];
+                a[i++] = a[j];
+                a[j--] = tmp;
+            }
+        }
+        if (k <= j)
+            hi = j;
+        else if (k >= i)
+            lo = i;
+        else
+            break;
+    }
+    return a[k];
+}
+
+/* A small triangle at the top of the panel over each column with a reading
+ * above the range.
+ */
+static void
+mark_spikes(cairo_t *cr, const GArray *cols, double py)
+{
+    const struct column *c;
+    guint j;
+
+    for (j = 0; j < cols->len; j++) {
+        c = &g_array_index(cols, struct column, j);
+        if (c->cnt == 0 || !c->spike)
+            continue;
+        cairo_move_to(cr, c->x - 3, py + 6);
+        cairo_line_to(cr, c->x + 3, py + 6);
+        cairo_line_to(cr, c->x, py + 1);
+        cairo_close_path(cr);
+        cairo_fill(cr);
+    }
+}
 
 /* Whether the readings next to column k are at least DOT_GAP pixels away
  * (a gap or the end counts as far): then a line alone wouldn't show where
@@ -3937,7 +4059,8 @@ plot(cairo_t *cr, const struct frame *f, struct series *s, double py,
 {
     struct column *c, *prev = NULL, nc;
     GArray *cols;
-    double x, y;
+    double x, y, ycap = py + 8;
+    gboolean spike;
     gint64 t;
     guint j;
     int n = 0, st;
@@ -3962,16 +4085,24 @@ plot(cairo_t *cr, const struct frame *f, struct series *s, double py,
             (f->right - f->left);
         y = py + ph - 10 - (convert(s, g_array_index(s->v, double, j)) - lo) /
             (hi - lo) * (ph - 24);
+        /* Above the range (a spike in a clipped panel): pinned just above
+         * the top grid line, and marked
+         */
+        spike = y < ycap;
+        if (spike)
+            y = ycap;
         if (c != NULL && c->cnt > 0 && (int)floor(x) == (int)floor(c->x)) {
             c->ymin = MIN(c->ymin, y);
             c->ymax = MAX(c->ymax, y);
             c->ylast = y;
             c->cnt++;
+            c->spike = c->spike || spike;
             continue;
         }
         nc.x = x;
         nc.yfirst = nc.ylast = nc.ymin = nc.ymax = y;
         nc.cnt = 1;
+        nc.spike = spike;
         g_array_append_val(cols, nc);
     }
 
@@ -3999,6 +4130,7 @@ plot(cairo_t *cr, const struct frame *f, struct series *s, double py,
             }
         }
         cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+        mark_spikes(cr, cols, py);
         g_array_free(cols, TRUE);
         return;
     }
@@ -4040,6 +4172,7 @@ plot(cairo_t *cr, const struct frame *f, struct series *s, double py,
             cairo_fill(cr);
         }
     }
+    mark_spikes(cr, cols, py);
     g_array_free(cols, TRUE);
 }
 
@@ -4055,6 +4188,7 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
     char buf[64], vbuf[32], nbuf[16];
     double vlo, vhi;
     double namew, valw;
+    GArray *vals = NULL;
     gint64 t;
     guint i, j;
     int n, nsteps, nlines, pass;
@@ -4062,6 +4196,8 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
     /* The range of the visible readings */
     lo = HUGE_VAL;
     hi = -HUGE_VAL;
+    if (g == G_MS)
+        vals = g_array_new(FALSE, FALSE, sizeof(double));
     for (i = 0; i < series->len; i++) {
         s = g_ptr_array_index(series, i);
         if (s->ups != ups || s->group != g || !shown(s))
@@ -4072,7 +4208,22 @@ draw_panel(cairo_t *cr, const struct frame *f, int ups, int g, double py,
             v = convert(s, g_array_index(s->v, double, j));
             lo = MIN(lo, v);
             hi = MAX(hi, v);
+            if (vals != NULL)
+                g_array_append_val(vals, v);
         }
+    }
+    /* Round trips: a spike or two (a host busy booting) would squash the
+     * rest into the bottom of the panel, so the range holds CLIP_PCT percent
+     * of the readings, and plot() pins and marks the ones above it at the
+     * top.  A rise that lasts (a line under load) is more than the rest, so
+     * it still scales the panel.
+     */
+    if (vals != NULL) {
+        if (vals->len >= CLIP_MIN)
+            hi = MIN(hi, kth_smallest((double *)(void *)vals->data,
+                                      (int)vals->len,
+                                      (int)((vals->len - 1) * CLIP_PCT / 100)));
+        g_array_free(vals, TRUE);
     }
     if (lo > hi) {
         lo = 0;
@@ -4230,7 +4381,7 @@ draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
     double width, height, top, bottom, ph, py, x, tstep, tick, gtop, off;
     double axisrow;
     int npanels, ntitles, u, g, lastshown;
-    gboolean moved = FALSE;          /* axis=graphs: the axis placed */
+    gboolean moved = FALSE;          /* time_axis=graphs: the axis placed */
     char tbuf[16];
     cairo_text_extents_t te;
     struct tm tm;
@@ -4289,7 +4440,7 @@ draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
 
     /* All the UPSes' power together, in a line of its own above the graphs,
      * once two or more have some: the averages added up, their errors added
-     * as squares, an estimate if any of them is.  Those with total=false are
+     * as squares, an estimate if any of them is.  Those with counted_in= are
      * left out.  In bold, its figures in the columns of each graph's own.
      * On its left, how many of the UPSes it adds up when some have nothing,
      * and their last 30 days added up; the 30 days give way first where the
@@ -4362,8 +4513,8 @@ draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
     }
 
     /* The time axis under the graphs: right under the last graph shown, the
-     * folded ones after it under the axis, or with axis=bottom at the bottom
-     * of the window (the same height either way); with -v a line at the
+     * folded ones after it under the axis, or with time_axis=bottom at the
+     * bottom of the window (the same height either way); with -v a line at the
      * very bottom, wherever the axis is
      */
     axisrow = 28;
@@ -4398,7 +4549,7 @@ draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
         if (!any)
             continue;
         if (lastshown >= 0 && u > lastshown && !moved) {
-            bottom = py;            /* axis=graphs: the axis here */
+            bottom = py;            /* time_axis=graphs: the axis here */
             py += axisrow;
             moved = TRUE;
         }
@@ -4443,7 +4594,7 @@ draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
 
         /* A UPS that doesn't answer: "not answering since ..." centered over
          * its graph, or after the model if that leaves no room, in bold red
-         * that turns light for one second in every five; with critical=false
+         * that turns light for one second in every five; with alarm=false
          * in dim red, steady.
          */
         if (upss[u].down != 0) {
@@ -4491,7 +4642,7 @@ draw_graphs(GtkWidget *w, cairo_t *cr, gpointer data)
             if (upss[u].down == 0 &&
                 status_parts(&upss[u], st, vt, ld, rt, bt, sizeof(st), &crit,
                              &note)) {
-                if (crit && upss[u].nocrit) {   /* critical=false: dim red */
+                if (crit && upss[u].nocrit) {   /* alarm=false: dim red */
                     cairo_set_source_rgba(cr, pal->alert[0], pal->alert[1],
                                           pal->alert[2], 0.7);
                 } else if (crit) {
