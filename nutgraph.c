@@ -81,7 +81,10 @@
 
 #include <ctype.h>
 #include <err.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -108,6 +111,10 @@
 #define DOT_IN          1.5             /* Auto: back to dots once they are this far */
 #define AUTO_FAST       2               /* auto: seconds between readings while learning */
 #define AUTO_DOWN       10              /* auto: the same for a UPS down, not learned yet */
+#define DOWN_EVERY      10              /* a UPS that doesn't answer: asked at least this often */
+#define FAST_EVERY      2               /* and this often in its first FAST_FOR seconds */
+#define FAST_FOR        180
+#define CLOSED_ERR      "upsd closed the connection"    /* down at that very moment */
 #define LEARN_SECS      600             /* auto: seconds of fast readings to learn from */
 #define LEARN_GAPS      5               /* auto: a variable's gaps to learn from, at least */
 #define AUTO_GRACE      60              /* auto: seconds away from it that keep what was learned */
@@ -142,6 +149,7 @@ struct ups {
     GSocketClient      *client;     /* worker thread only */
     GSocketConnection  *conn;
     GDataInputStream   *in;
+    int                 wake[2];    /* pipe: wake_readers() -> its worker */
     GtkWidget          *head;       /* its name by the arrow (main thread) */
     GtkWidget          *status;     /* and its readings under it */
     GtkWidget          *box;
@@ -246,6 +254,7 @@ struct reading {
     char       *location; /* device.location */
     char       *status;   /* ups.status */
     gint64      took;     /* microseconds the reading took, for -vv */
+    gboolean    unreachable;    /* upsd itself didn't answer, not just ERR */
 };
 
 static struct ups   upss[MAXUPS];
@@ -707,8 +716,10 @@ nut_read(int i)
     r->ups = i;
     r->t = g_get_real_time() / G_USEC_PER_SEC;
     r->pairs = g_ptr_array_new();
-    if (!nut_open(u, &r->err))
+    if (!nut_open(u, &r->err)) {
+        r->unreachable = TRUE;
         return r;
+    }
     cmd = g_strdup_printf("LIST VAR %s\n", u->name);
     end = g_strdup_printf("END LIST VAR %s", u->name);
     if (!nut_send(u, cmd, &r->err))
@@ -745,6 +756,7 @@ nut_read(int i)
     g_free(end);
     return r;
 fail:
+    r->unreachable = TRUE;
     nut_close(u);
     g_free(cmd);
     g_free(end);
@@ -1572,9 +1584,10 @@ tick_var(struct series *s)
 
 /* The default ticks (ups.realpower, ups.power) find nothing on a UPS that
  * doesn't report power, as many smaller ones don't: tick ups.load instead,
- * which nearly all report, or for a host that nutbridge pings, its average
- * and slowest round trip.  Once per UPS, as soon as its variables are known,
- * and only with the defaults (no -o, no saved ticks for it).
+ * which nearly all report, or for a host that nutbridge pings or asks for a
+ * DNS name, its average and slowest round trip (*.rtt.avg, *.rtt.max).  Once
+ * per UPS, as soon as its variables are known, and only with the defaults
+ * (no -o, no saved ticks for it).
  */
 static void
 default_ticks(int ups)
@@ -1597,9 +1610,9 @@ default_ticks(int ups)
             return;                 /* something is ticked already */
         if (strcmp(s->var, "ups.load") == 0)
             load = s;
-        else if (strcmp(s->var, "ping.rtt.avg") == 0)
+        else if (g_str_has_suffix(s->var, ".rtt.avg"))
             avg = s;
-        else if (strcmp(s->var, "ping.rtt.max") == 0)
+        else if (g_str_has_suffix(s->var, ".rtt.max"))
             max = s;
     }
 
@@ -2404,14 +2417,25 @@ span_end(struct ups *u, gint64 to)
 }
 
 /* A UPS stopped answering: it has been down since its last good reading, or
- * since nutgraph started if that is later (before, nobody was looking).
+ * since nutgraph started if that is later (before, nobody was looking).  But
+ * where upsd closed the connection (exact), it went down at that reading, t.
  */
 static void
-span_down(struct ups *u, gint64 t)
+span_down(struct ups *u, gint64 t, gboolean exact)
 {
-    gint64 from = MAX(u->last_ok, u->started);
+    gint64 from = exact ? t : MAX(u->last_ok, u->started);
 
     span_add(u, SPAN_DOWN, from != 0 ? from : t, 0);
+}
+
+/* Whether a failed reading's error says upsd closed the connection, which
+ * the reader sees the moment it happens: then the outage began right then,
+ * not somewhere after the last good reading.
+ */
+static gboolean
+down_exact(const char *err)
+{
+    return err != NULL && strcmp(err, CLOSED_ERR) == 0;
 }
 
 /* A gap in each variable a good reading didn't report, once: it stopped
@@ -2578,11 +2602,13 @@ load_history(int ups)
             }
 
             if (f[1] != NULL && strcmp(f[1], "DOWN") == 0) {
+                gboolean exact = down_exact(f[2]);
+
                 gap_all(ups, t);
                 if (u->down == 0)
-                    u->down = u->last_ok != 0 ? u->last_ok : t;
+                    u->down = exact || u->last_ok == 0 ? t : u->last_ok;
                 if (!span_open(u))
-                    span_down(u, t);
+                    span_down(u, t, exact);
                 g_strfreev(f);
                 continue;
             }
@@ -2809,11 +2835,13 @@ store(gpointer data)
         vlog(2, "%s: read %u variables in %.0f ms", u->label,
              r->pairs != NULL ? r->pairs->len : 0, r->took / 1000.0);
     if (r->err != NULL) {
+        gboolean exact = down_exact(r->err);
+
         gap_all(r->ups, r->t);
         if (u->down == 0)
-            u->down = u->last_ok != 0 ? u->last_ok : r->t;
+            u->down = exact || u->last_ok == 0 ? r->t : u->last_ok;
         if (!span_open(u))
-            span_down(u, r->t);
+            span_down(u, r->t, exact);
         log_mark(u, r->t, "DOWN", r->err);
         u->etlast = 0;              /* no energy across an outage */
     } else {
@@ -2940,18 +2968,38 @@ store(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
-/* The readers sleep on wake_cond until their next reading; whatever changes
- * an interval wakes them, so a shorter one takes effect at once.
+/* The readers sleep in poll() until their next reading, and a byte in their
+ * pipe wakes them: 'i' when an interval changed, so a shorter one takes
+ * effect at once, 'd' when another reader found their upsd gone and 'u' when
+ * back, to read at once if they don't know yet.  A pipe that is full has a
+ * wake-up pending already.
  */
-static GMutex       wake_lock;
-static GCond        wake_cond;
-
 static void
 wake_readers(void)
 {
-    g_mutex_lock(&wake_lock);
-    g_cond_broadcast(&wake_cond);
-    g_mutex_unlock(&wake_lock);
+    int i;
+
+    for (i = 0; i < nups; i++)
+        if (write(upss[i].wake[1], "i", 1) < 0)
+            ;                       /* full: one is pending already */
+}
+
+/* Reader i found its upsd gone, or back: the other readers of the same upsd
+ * read at once, rather than at their own next reading.  Each acts only on
+ * news it doesn't have yet (gone while it had it answering, or back while it
+ * had it gone), so it reads once, and they don't wake each other over and
+ * over.
+ */
+static void
+wake_host(int i, gboolean gone)
+{
+    int j;
+
+    for (j = 0; j < nups; j++)
+        if (j != i && upss[j].port == upss[i].port &&
+            strcmp(upss[j].host, upss[i].host) == 0 &&
+            write(upss[j].wake[1], gone ? "d" : "u", 1) < 0)
+            ;                       /* full: one is pending already */
 }
 
 /* A UPS's own interval in auto, waking the readers when it changes.
@@ -2985,7 +3033,13 @@ static gpointer
 worker(gpointer data)
 {
     int i = GPOINTER_TO_INT(data);
-    gint64 next;
+    struct ups *u = &upss[i];
+    struct pollfd fds[2];
+    gboolean down, gone, was_gone = FALSE, closed = FALSE;
+    gboolean bad, was_bad = FALSE;
+    gint64 next, now, bad_since = 0, gap;
+    char buf[64];
+    int k, n, got;
 
     next = g_get_monotonic_time();
     for (;;) {
@@ -2993,19 +3047,80 @@ worker(gpointer data)
         struct reading *r = nut_read(i);
 
         r->took = g_get_monotonic_time() - t0;  /* for -vv */
-        g_idle_add(store, r);
-        next += period(i);
-        /* Sleep until the next reading, or until wake_readers() says an
-         * interval changed: a shorter one then counts from now
+        down = r->err != NULL;
+        gone = r->unreachable;
+        /* Not answering, or its driver still starting (WAIT, no values
+         * yet): either may pass any moment
          */
-        g_mutex_lock(&wake_lock);
-        while (g_get_monotonic_time() < next) {
-            if (!g_cond_wait_until(&wake_cond, &wake_lock, next))
-                break;              /* time for the next reading */
-            if (next - g_get_monotonic_time() > period(i))
-                next = g_get_monotonic_time() + period(i);
+        bad = down || (r->status != NULL && strstr(r->status, "WAIT") != NULL);
+        /* Woken by the close, and it failed: upsd went away just now */
+        if (closed && gone) {
+            g_free(r->err);
+            r->err = g_strdup(CLOSED_ERR);
         }
-        g_mutex_unlock(&wake_lock);
+        closed = FALSE;
+        g_idle_add(store, r);
+        /* upsd gone or back: the other readers of it look at once.  Not
+         * for an ERR from upsd, such as one driver not connected: the
+         * others are fine then.
+         */
+        if (gone != was_gone)
+            wake_host(i, gone);
+        was_gone = gone;
+        next += period(i);
+        /* One that doesn't answer, or whose driver is starting, is asked
+         * every FAST_EVERY seconds for its first FAST_FOR, when it most
+         * likely comes back (a restart, a blip), then at least every
+         * DOWN_EVERY: quick at the start, and no busier than that while it
+         * stays off on purpose.
+         */
+        now = g_get_monotonic_time();
+        if (bad && !was_bad)
+            bad_since = now;
+        was_bad = bad;
+        if (bad) {
+            gap = now - bad_since < (gint64)FAST_FOR * G_USEC_PER_SEC ?
+                FAST_EVERY : DOWN_EVERY;
+            if (next - now > gap * G_USEC_PER_SEC)
+                next = now + gap * G_USEC_PER_SEC;
+        }
+
+        /* Sleep until the next reading.  Wake earlier when wake_readers()
+         * says an interval changed (a shorter one then counts from now), or
+         * when upsd closes the connection, as it does when it stops: then
+         * read at once, so the UPS shows as not answering now, not at its
+         * next reading.
+         */
+        while ((now = g_get_monotonic_time()) < next) {
+            fds[0].fd = u->wake[0];
+            fds[0].events = POLLIN;
+            fds[0].revents = 0;
+            n = 1;
+            if (u->conn != NULL) {
+                fds[1].fd = g_socket_get_fd(
+                    g_socket_connection_get_socket(u->conn));
+                fds[1].events = POLLIN;
+                fds[1].revents = 0;
+                n = 2;
+            }
+            if (poll(fds, n, (int)((next - now + 999) / 1000)) < 0 &&
+                errno != EINTR)
+                err(EX_OSERR, "poll");
+            if (fds[0].revents != 0) {
+                while ((got = (int)read(u->wake[0], buf, sizeof(buf))) > 0)
+                    for (k = 0; k < got; k++)
+                        if ((buf[k] == 'd' && !was_gone) ||
+                            (buf[k] == 'u' && was_gone))
+                            next = g_get_monotonic_time();
+                if (next - g_get_monotonic_time() > period(i))
+                    next = g_get_monotonic_time() + period(i);
+            }
+            if (n == 2 && fds[1].revents != 0) {
+                vlog(2, "%s: %s", u->label, CLOSED_ERR);
+                closed = TRUE;
+                next = g_get_monotonic_time();
+            }
+        }
         if (next < g_get_monotonic_time())
             next = g_get_monotonic_time();
     }
@@ -5149,6 +5264,7 @@ add_ups(const char *spec)
 {
     struct ups *u;
     char *s, *at, *colon;
+    int k;
 
     if (nups == MAXUPS)
         errx(EX_USAGE, "at most %d UPSes", MAXUPS);
@@ -5169,6 +5285,14 @@ add_ups(const char *spec)
     u->name = s;
     u->label = strcmp(u->host, "localhost") == 0 ? g_strdup(u->name) :
         g_strdup_printf("%s@%s", u->name, u->host);
+
+    /* Its worker's wake-up pipe, before anything can call wake_readers() */
+    if (pipe(u->wake) != 0)
+        err(EX_OSERR, "a pipe for %s", u->label);
+    for (k = 0; k < 2; k++)
+        if (fcntl(u->wake[k], F_SETFD, FD_CLOEXEC) == -1 ||
+            fcntl(u->wake[k], F_SETFL, O_NONBLOCK) == -1)
+            err(EX_OSERR, "a pipe for %s", u->label);
 }
 
 /* No UPS given: every UPS upsd on localhost knows (LIST UPS).

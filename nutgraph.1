@@ -37,8 +37,8 @@ Then come percent, volts, amperes, hertz, temperatures
 .Pq converted to degrees Fahrenheit ,
 times
 .Pq converted to minutes ,
-and round-trip times in milliseconds, as the ping type of nutbridge reports
-them.
+and round-trip times in milliseconds, as the ping and dns types of nutbridge
+report them.
 The range of the milliseconds panel holds 98% of the readings, so a spike
 or two, such as a host still busy booting, doesn't squash the rest.
 A reading above the range is pinned to the top, with a small triangle over
@@ -168,8 +168,24 @@ since the UPS itself may be fine.
 With the pointer on its name, the sidebar shows the error itself.
 Its lines break there, and its legend shows a dash.
 .Nm
-keeps asking every interval, and the UPS picks up by itself when it answers
-again.
+keeps asking, every two seconds for the first three minutes, when it most
+likely comes back, and then every interval, but at least every ten seconds.
+The UPS picks up by itself when it answers again.
+A UPS whose driver is still starting
+.Pq status WAIT , without values yet
+is asked every two seconds for its first three minutes too.
+.Pp
+When
+.Xr upsd 8
+stops, it closes its connections, and
+.Nm
+notices at once, not at the next reading.
+Then the outage shows from that very moment, with the error
+.Dq upsd closed the connection ,
+since there the time is known.
+When a reading finds
+.Xr upsd 8
+gone or back, the other UPSes on the same host are read at once as well.
 .Pp
 A UPS that hasn't answered yet gets a placeholder graph, its name over an
 empty panel, so the layout doesn't jump when it does.
